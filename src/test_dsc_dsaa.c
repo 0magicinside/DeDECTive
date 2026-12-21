@@ -81,9 +81,10 @@ int main(void) {
     uint8_t k_pin[16], uak[16], ks_a[16], res_a[16];
     for (int i = 0; i < 16; i++) k_pin[i] = (uint8_t)"1234"[i % 4];
     dsaa_calc(k_pin, rs_pair, uak);
+    for (int i = 0; i < 16; i++) uak[i] ^= 0xAAu;
     dsaa_calc(uak, auth.rs, ks_a);
     dsaa_calc(ks_a, auth.rand_f, res_a);
-    memcpy(auth.res1, res_a, 4);
+    memcpy(auth.res1, res_a + 12, 4);
 
     char found_pin[5] = {0};
     uint8_t found_ck[8] = {0};

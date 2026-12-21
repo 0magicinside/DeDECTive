@@ -23,19 +23,20 @@ bool dsaa_verify_ac_candidate(const uint8_t ac[16],
     uint8_t k_pin[16];
     ac_to_k(ac, ac_len, k_pin);
 
-    /* Step 1: A21(K_pin, RS_pairing) -> UAK (128-bit) */
+    /* Step 1: A21(K_pin, RS_pairing) -> UAK (128-bit, every 2nd bit inverted: XOR 0xAA) */
     uint8_t uak[16];
     dsaa_calc(k_pin, rs_pairing, uak);
+    for (int i = 0; i < 16; i++) uak[i] ^= 0xAAu;
 
     /* Step 2: A11(UAK, RS_auth) -> KS (128-bit) */
     uint8_t ks[16];
     dsaa_calc(uak, auth->rs, ks);
 
-    /* Step 3: A12(KS, RAND_F) -> RES1 (bytes 0..3) + DCK (bytes 4..11) */
+    /* Step 3: A12(KS, RAND_F) -> DCK (bytes 4..11) + RES1 (bytes 12..15) */
     uint8_t a12_out[16];
     dsaa_calc(ks, auth->rand_f, a12_out);
 
-    if (memcmp(a12_out, auth->res1, 4) != 0) {
+    if (memcmp(a12_out + 12, auth->res1, 4) != 0) {
         return false;
     }
 
