@@ -1,5 +1,6 @@
 #define SDL_MAIN_HANDLED
 #include "iq_source.h"
+#include <atomic>
 #include "source_factory.h"
 #include "wideband_monitor.h"
 #include "hopping_scanner.h"
@@ -50,10 +51,14 @@ struct GuiState {
     bool  follow_call = false; // auto-retune when call moves channels
     int   band_index = 0;      // 0 = US, 1 = EU
     int   source_index = 0;    // index into available source list
+    char  dsc_key_hex[32] = "";
+    bool  dsc_key_is_dck  = false;
+    std::string dsc_key_status;
 };
 
 // Narrowband state: single-channel decode pipeline
 struct NarrowbandContext {
+    std::atomic<bool>              stopped{false};
     PhaseDiff                        phase_diff;
     DCBlocker                        dc_blocker;
     std::unique_ptr<PacketReceiver>  receiver;
@@ -89,6 +94,23 @@ struct CaptureController {
 
     // Narrowband state
     NarrowbandContext nb;
+    int      dsc_ck_len  = 0;
+    uint8_t  dsc_ck[16]  = {};
+
+    void set_dsc_key(const uint8_t ck[16], int len) {
+        std::memcpy(dsc_ck, ck, 16);
+        dsc_ck_len = len;
+        if (nb.decoder) {
+            if (len == 16) nb.decoder->set_default_cipher_key_128(dsc_ck, 0x02, true);
+            else if (len == 8) nb.decoder->set_default_cipher_key(dsc_ck, true);
+        }
+    }
+
+    void clear_dsc_key() {
+        std::memset(dsc_ck, 0, sizeof(dsc_ck));
+        dsc_ck_len = 0;
+        if (nb.decoder) nb.decoder->clear_default_cipher_key();
+    }
 
     const char* source_name() const { return source ? source->name() : "-"; }
 
@@ -204,6 +226,11 @@ struct CaptureController {
             }
         );
 
+        if (dsc_ck_len == 16)
+            nb.decoder->set_default_cipher_key_128(dsc_ck, 0x02, true);
+        else if (dsc_ck_len == 8)
+            nb.decoder->set_default_cipher_key(dsc_ck, true);
+
         nb.receiver = std::make_unique<PacketReceiver>(
             [this](const ReceivedPacket& pkt) {
                 ++nb.packets_seen;
@@ -223,10 +250,13 @@ struct CaptureController {
         }
 
         if (!source->start([this](const std::complex<float>* samples, size_t n) {
+                if (nb.stopped.load(std::memory_order_relaxed)) return;
                 for (size_t i = 0; i < n; ++i) {
+                    if (nb.stopped.load(std::memory_order_relaxed)) return;
                     auto s = dc_block_enabled
                         ? nb.dc_blocker.process(samples[i]) : samples[i];
                     float phase = nb.phase_diff.process(s);
+                    if (!nb.receiver) return;
                     nb.receiver->process_sample(phase);
                 }
             })) {
@@ -251,6 +281,9 @@ struct CaptureController {
             device_open = false;
         }
         audio.stop();
+        // Mark the narrowband pipeline as stopped so no in-flight source
+        // callback touches the (about to be reset) receiver/decoder.
+        nb.stopped.store(true, std::memory_order_release);
         nb.receiver.reset();
         nb.decoder.reset();
         nb.channel_index = -1;
@@ -377,6 +410,47 @@ void draw_wideband_slot_grid(const WidebandSnapshot& snapshot, const ImVec2& siz
     }
 }
 
+int parse_hex_key_gui(const char* hex_str, uint8_t out_ck[16], bool reverse_bytes_64) {
+    if (!hex_str) return 0;
+    uint8_t nibbles[32];
+    int count = 0;
+    for (const char* p = hex_str; *p; ++p) {
+        char c = *p;
+        if (c == ':' || c == '-' || c == ' ' || c == '\t') continue;
+        int val = -1;
+        if (c >= '0' && c <= '9') val = c - '0';
+        else if (c >= 'a' && c <= 'f') val = 10 + (c - 'a');
+        else if (c >= 'A' && c <= 'F') val = 10 + (c - 'A');
+        else return 0;
+        if (count >= 32) return 0;
+        nibbles[count++] = static_cast<uint8_t>(val);
+    }
+    if (count != 16 && count != 32) return 0;
+    int nbytes = count / 2;
+    std::memset(out_ck, 0, 16);
+    for (int i = 0; i < nbytes; ++i) {
+        uint8_t b = static_cast<uint8_t>((nibbles[2 * i] << 4) | nibbles[2 * i + 1]);
+        int idx = (reverse_bytes_64 && nbytes == 8) ? (7 - i) : i;
+        out_ck[idx] = b;
+    }
+    return nbytes;
+}
+
+std::string format_part_caps_gui(const PartInfo& p) {
+    std::string s;
+    if (p.dsc2_supported) s += "DSC2";
+    else if (p.dsc_supported) s += "DSC";
+    if (p.dsaa2_supported) {
+        if (!s.empty()) s += "+";
+        s += "DSAA2";
+    }
+    if (p.cipher_active) {
+        if (!s.empty()) s += "/";
+        s += "ENC";
+    }
+    return s.empty() ? "-" : s;
+}
+
 void draw_part_summary_card(const char* title,
                             const PartInfo* part,
                             const ImVec4& accent,
@@ -394,6 +468,11 @@ void draw_part_summary_card(const char* title,
     ImGui::Text("Part ID: %s", part->part_id_valid ? part->part_id_hex().c_str() : "---");
     ImGui::Text("Slot: %u", static_cast<unsigned>(part->slot));
     ImGui::Text("Qt sync: %s", part->qt_synced ? "YES" : "no");
+    if (part->mfn_synced)
+        ImGui::Text("MFN: 0x%06X", part->multiframe_num);
+    else
+        ImGui::Text("MFN: ---");
+    ImGui::Text("Sec: %s", format_part_caps_gui(*part).c_str());
     ImGui::Text("Voice: %s", part->voice_present ? "YES" : "no");
     ImGui::Spacing();
     ImGui::Text("Decoded: %llu", static_cast<unsigned long long>(part->voice_frames_ok));
@@ -651,7 +730,7 @@ void draw_narrowband_panel(CaptureController& controller, const ImVec2& size) {
         if (!pp_part && parts[i].type == PartType::PP) pp_part = &parts[i];
     }
 
-    const float cards_h = 165.0f;
+    const float cards_h = 195.0f;
     const float gap = ImGui::GetStyle().ItemSpacing.x;
     const float card_w = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
     draw_part_summary_card("RFP Summary", rfp_part, ImVec4(0.5f, 0.8f, 1.0f, 1.0f),
@@ -662,7 +741,7 @@ void draw_narrowband_panel(CaptureController& controller, const ImVec2& size) {
 
     ImGui::Spacing();
 
-    if (part_count > 0 && ImGui::BeginTable("nb_parts", 10,
+    if (part_count > 0 && ImGui::BeginTable("nb_parts", 12,
             ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
             ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
             ImVec2(-1.0f, 0.0f))) {
@@ -671,6 +750,8 @@ void draw_narrowband_panel(CaptureController& controller, const ImVec2& size) {
         ImGui::TableSetupColumn("Slot");
         ImGui::TableSetupColumn("Voice");
         ImGui::TableSetupColumn("Qt Sync");
+        ImGui::TableSetupColumn("MFN");
+        ImGui::TableSetupColumn("Sec");
         ImGui::TableSetupColumn("Decoded");
         ImGui::TableSetupColumn("XCRC Fail");
         ImGui::TableSetupColumn("Skipped");
@@ -700,26 +781,33 @@ void draw_narrowband_panel(CaptureController& controller, const ImVec2& size) {
             else
                 ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "no");
             ImGui::TableSetColumnIndex(5);
+            if (p.mfn_synced)
+                ImGui::Text("0x%06X", p.multiframe_num);
+            else
+                ImGui::Text("-");
+            ImGui::TableSetColumnIndex(6);
+            ImGui::Text("%s", format_part_caps_gui(p).c_str());
+            ImGui::TableSetColumnIndex(7);
             if (p.voice_frames_ok > 0)
                 ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "%llu",
                                    static_cast<unsigned long long>(p.voice_frames_ok));
             else
                 ImGui::Text("0");
-            ImGui::TableSetColumnIndex(6);
+            ImGui::TableSetColumnIndex(8);
             if (p.voice_xcrc_fail > 0)
                 ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "%llu",
                                    static_cast<unsigned long long>(p.voice_xcrc_fail));
             else
                 ImGui::Text("0");
-            ImGui::TableSetColumnIndex(7);
+            ImGui::TableSetColumnIndex(9);
             if (p.voice_skipped > 0)
                 ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%llu",
                                    static_cast<unsigned long long>(p.voice_skipped));
             else
                 ImGui::Text("0");
-            ImGui::TableSetColumnIndex(8);
+            ImGui::TableSetColumnIndex(10);
             ImGui::Text("%llu", static_cast<unsigned long long>(p.packets_ok));
-            ImGui::TableSetColumnIndex(9);
+            ImGui::TableSetColumnIndex(11);
             if (p.packets_bad_crc > 0)
                 ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%llu",
                                    static_cast<unsigned long long>(p.packets_bad_crc));
@@ -767,6 +855,21 @@ void draw_vertical_range_controls(const char* min_label,
 }
 
 bool save_screenshot_ppm(const std::string& path, int width, int height) {
+    // Security: reject path traversal attempts (e.g. "../../etc/passwd").
+    // Only bare filenames or simple relative paths without ".." components
+    // are allowed.
+    if (path.empty()) return false;
+    {
+        std::string::size_type start = 0;
+        while (start <= path.size()) {
+            std::string::size_type end = path.find('/', start);
+            if (end == std::string::npos) end = path.size();
+            if (path.compare(start, end - start, "..") == 0) return false;
+            if (end == path.size()) break;
+            start = end + 1;
+        }
+    }
+
     std::vector<unsigned char> pixels(static_cast<size_t>(width) * static_cast<size_t>(height) * 3);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
@@ -1103,6 +1206,33 @@ int main(int argc, char* argv[]) {
 
             ImGui::BulletText("Audio: %s",
                               controller.audio.is_running() ? "playing" : "stopped");
+        }
+
+        // DSC / DSC2 Cipher Key (64-bit or 128-bit hex)
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Text("DSC / DSC2 Cipher Key");
+        ImGui::Separator();
+        ImGui::InputTextWithHint("##dsc_key", "16 (DSC) or 32 (DSC2) hex", gui_state.dsc_key_hex, sizeof(gui_state.dsc_key_hex));
+        ImGui::Checkbox("DCK (reverse 64-bit bytes)", &gui_state.dsc_key_is_dck);
+        if (ImGui::Button("Apply Key")) {
+            uint8_t ck[16];
+            int klen = parse_hex_key_gui(gui_state.dsc_key_hex, ck, gui_state.dsc_key_is_dck);
+            if (klen > 0) {
+                controller.set_dsc_key(ck, klen);
+                gui_state.dsc_key_status = (klen == 16) ? "DSC2 128-bit key active" : "DSC 64-bit key active";
+            } else {
+                gui_state.dsc_key_status = "Need 16 or 32 hex chars";
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear Key")) {
+            controller.clear_dsc_key();
+            gui_state.dsc_key_hex[0] = '\0';
+            gui_state.dsc_key_status = "Key cleared";
+        }
+        if (!gui_state.dsc_key_status.empty()) {
+            ImGui::TextWrapped("%s", gui_state.dsc_key_status.c_str());
         }
 
         // Follow call — narrowband only

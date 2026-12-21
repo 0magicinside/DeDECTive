@@ -14,8 +14,11 @@ inline constexpr int MAX_PARTS = 8;
 inline constexpr uint32_t RFP_SYNC_FIELD = 0xAAAAE98A;
 
 // Payload bits after the sync field captured for one packet.
-// = 64 (A-field) + 320 (B-field) + 4 (X-CRC) = 388 bits
+// P32 (full slot):   64 (A-field) + 320 (B-field) + 4 (X-CRC) = 388 bits
+// D80 (double slot): 64 (A-field) + 800 (B-field) + 4 (X-CRC) = 868 bits
 inline constexpr int P32_D_FIELD_BITS = 388;
+inline constexpr int D80_D_FIELD_BITS = 868;
+inline constexpr int MAX_D_FIELD_BITS = D80_D_FIELD_BITS;
 
 // Inter-frame and inter-slot timing (in input samples at 4,608,000 Hz)
 // DECT slot = 480 symbols × 4 samp/sym = 1920 samples
@@ -27,7 +30,8 @@ inline constexpr uint64_t TIME_TOL         = 10; // ±10 samples tolerance
 enum class PartType { RFP, PP };
 
 struct ReceivedPacket {
-    uint8_t  bits[P32_D_FIELD_BITS]; // raw payload bits (1 bit per byte)
+    uint8_t  bits[MAX_D_FIELD_BITS]; // raw payload bits (1 bit per byte)
+    uint16_t bit_len;                // P32_D_FIELD_BITS (388) or D80_D_FIELD_BITS (868)
     int      rx_id;                  // internal part index [0, MAX_PARTS)
     uint32_t rx_seq;                 // frame sequence counter (mod 32)
     PartType type;
@@ -48,8 +52,8 @@ using PacketCallback = std::function<void(const ReceivedPacket&)>;
 //   1. Maintains 4 interleaved 32-bit shift registers (one per sub-sample phase).
 //   2. Each new bit is compared against RFP_SYNC_FIELD and ~RFP_SYNC_FIELD.
 //   3. When sync detected, searches a short window of buffered samples for the
-//      best sampling point (maximum energy), then extracts 388 payload bits at
-//      the chosen phase, 1 bit every 4 samples.
+//      best sampling point (maximum energy), then extracts 388 (P32) or 868 (D80)
+//      payload bits at the chosen phase, 1 bit every 4 samples.
 //   4. Tracks up to MAX_PARTS concurrent devices by timing.
 //   5. Reports inactive parts via lost_callback.
 
@@ -62,6 +66,10 @@ public:
     void process_sample(float phase_val) noexcept;
 
     void reset() noexcept;
+
+    // Enable/disable Double-Slot (D80, 868-bit) reception (default: false = P32 388-bit)
+    void set_d80_enabled(bool enabled) noexcept { d80_enabled_ = enabled; }
+    bool d80_enabled() const noexcept { return d80_enabled_; }
 
 private:
     // ── sync detection ────────────────────────────────────────────────────
@@ -82,6 +90,7 @@ private:
     int       end_pos_;
     int       smpl_cnt_;           // counts 0–3 for 4:1 decimation
     int       out_bit_cnt_;        // how many payload bits collected so far
+    bool      d80_enabled_;        // false = P32 (388 bits), true = D80 (868 bits)
 
     uint64_t  inc_smpl_cnt_;       // running input sample counter
 

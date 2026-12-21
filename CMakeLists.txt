@@ -11,6 +11,8 @@ option(BUILD_GUI   "Build the GUI frontend (requires SDL2 + imgui + OpenGL)" ON)
 option(DEDECTIVE_WITH_HACKRF  "Build the HackRF backend if the SDK is found" ON)
 option(DEDECTIVE_WITH_SDRPLAY "Build the SDRplay backend if the SDK is found" ON)
 option(DEDECTIVE_WITH_PLUTO   "Build the PlutoSDR (libiio) backend if found" ON)
+option(DEDECTIVE_WITH_DSC     "Enable DSC decryption support (EN 300 175-7)" ON)
+option(BUILD_DSC_TESTS        "Build standalone DSC/DSAA unit tests" ON)
 
 set(THIRD_PARTY "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 
@@ -106,7 +108,16 @@ set(CORE_SOURCES
     src/hopping_scanner.cpp
     src/audio_output.cpp
     src/g72x.c
+    src/g722_decode.c
 )
+if(DEDECTIVE_WITH_DSC)
+    list(APPEND CORE_SOURCES
+        src/dsc_cipher.c
+        src/dsc2_cipher.c
+        src/dsc_collector.c
+        src/dsaa.c
+    )
+endif()
 if(HAVE_HACKRF)
     list(APPEND CORE_SOURCES src/hackrf_source.cpp)
 endif()
@@ -123,6 +134,10 @@ target_include_directories(dedective_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${THIRD_PARTY}/miniaudio"
 )
+
+if(DEDECTIVE_WITH_DSC)
+    target_compile_definitions(dedective_core PRIVATE DEDECTIVE_WITH_DSC)
+endif()
 
 if(HAVE_HACKRF)
     target_compile_definitions(dedective_core PRIVATE DEDECTIVE_HAVE_HACKRF)
@@ -224,6 +239,39 @@ if(BUILD_GUI)
         endif()
     else()
         message(STATUS "GUI dependencies not found — not building dedective_gui")
+    endif()
+endif()
+
+# ── Standalone DSC/DSAA unit tests & Offline Solver CLI ───────────────────────
+if(BUILD_DSC_TESTS AND DEDECTIVE_WITH_DSC)
+    find_package(OpenMP QUIET)
+    add_executable(test_dsc_dsaa
+        src/test_dsc_dsaa.c
+        src/g722_decode.c
+        src/dsc_cipher.c
+        src/dsc2_cipher.c
+        src/dsc_collector.c
+        src/dsc_solver.c
+        src/dsaa.c
+        src/dsaa_attack.c
+    )
+    target_include_directories(test_dsc_dsaa PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
+    add_executable(dsc_crack
+        src/dsc_crack_cli.c
+        src/dsc_cipher.c
+        src/dsc_collector.c
+        src/dsc_solver.c
+        src/dsaa.c
+        src/dsaa_attack.c
+    )
+    target_include_directories(dsc_crack PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    if(OpenMP_C_FOUND)
+        target_link_libraries(dsc_crack PRIVATE OpenMP::OpenMP_C)
+        target_link_libraries(test_dsc_dsaa PRIVATE OpenMP::OpenMP_C)
+    endif()
+    if(NOT WIN32)
+        target_link_libraries(dsc_crack PRIVATE m)
     endif()
 endif()
 

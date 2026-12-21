@@ -15,6 +15,7 @@ PacketReceiver::PacketReceiver(PacketCallback on_packet,
     , end_pos_(0)
     , smpl_cnt_(0)
     , out_bit_cnt_(0)
+    , d80_enabled_(false)
     , inc_smpl_cnt_(0)
     , part_activity_(0)
     , cur_part_rx_id_(-1)
@@ -138,7 +139,7 @@ int PacketReceiver::check_part_activity() noexcept {
 }
 
 void PacketReceiver::process_sample(float phase_val) noexcept {
-    // Bit decision: positive phase → 0, negative → 1
+    // Bit decision: positive phase -> 0, negative -> 1
     uint32_t rx_bit = (phase_val >= 0.0f) ? 0u : 1u;
 
     // Push bit into the current interleaved shift register
@@ -194,7 +195,9 @@ void PacketReceiver::process_sample(float phase_val) noexcept {
             cur_packet_.bits[out_bit_cnt_] = static_cast<uint8_t>(rx_bit);
             ++out_bit_cnt_;
 
-            if (out_bit_cnt_ == P32_D_FIELD_BITS) {
+            int target_bits = d80_enabled_ ? D80_D_FIELD_BITS : P32_D_FIELD_BITS;
+            if (out_bit_cnt_ == target_bits) {
+                cur_packet_.bit_len = static_cast<uint16_t>(out_bit_cnt_);
                 if (on_packet_) on_packet_(cur_packet_);
                 sync_state_ = SyncState::WaitBegin;
             }

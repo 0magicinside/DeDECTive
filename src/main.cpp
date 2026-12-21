@@ -114,6 +114,48 @@ struct RawTerminal {
 #endif
 };
 
+// ── Hex key parser (64-bit DSC or 128-bit DSC2 CK/DCK) ───────────────────────
+static int parse_hex_key(const char* hex_str, uint8_t out_ck[16], bool reverse_bytes_64) {
+    if (!hex_str) return 0;
+    uint8_t nibbles[32];
+    int count = 0;
+    for (const char* p = hex_str; *p; ++p) {
+        char c = *p;
+        if (c == ':' || c == '-' || c == ' ' || c == '\t') continue;
+        int val = -1;
+        if (c >= '0' && c <= '9') val = c - '0';
+        else if (c >= 'a' && c <= 'f') val = 10 + (c - 'a');
+        else if (c >= 'A' && c <= 'F') val = 10 + (c - 'A');
+        else return 0;
+        if (count >= 32) return 0;
+        nibbles[count++] = static_cast<uint8_t>(val);
+    }
+    if (count != 16 && count != 32) return 0;
+    int nbytes = count / 2;
+    std::memset(out_ck, 0, 16);
+    for (int i = 0; i < nbytes; ++i) {
+        uint8_t b = static_cast<uint8_t>((nibbles[2 * i] << 4) | nibbles[2 * i + 1]);
+        int idx = (reverse_bytes_64 && nbytes == 8) ? (7 - i) : i;
+        out_ck[idx] = b;
+    }
+    return nbytes;
+}
+
+static std::string format_sec_caps(const PartInfo& p) {
+    std::string s;
+    if (p.dsc2_supported) s += "DSC2";
+    else if (p.dsc_supported) s += "DSC";
+    if (p.dsaa2_supported) {
+        if (!s.empty()) s += "+";
+        s += "A2";
+    }
+    if (p.cipher_active) {
+        if (!s.empty()) s += "/";
+        s += "ENC";
+    }
+    return s.empty() ? "-" : s;
+}
+
 // ── Narrowband voice-decode context ───────────────────────────────────────────
 struct NarrowbandState {
     PhaseDiff                        phase_diff;
@@ -135,7 +177,9 @@ struct NarrowbandState {
 // ── Voice-follow mode ─────────────────────────────────────────────────────────
 static int voice_follow_mode(IqSource& source,
                              uint32_t lna_gain, uint32_t vga_gain,
-                             bool amp_enable, DectBand band)
+                             bool amp_enable, DectBand band,
+                             int dsc_ck_len, const uint8_t dsc_ck[16],
+                             uint8_t bfield_fmt, const std::string& capture_ks_prefix, bool d80_mode)
 {
     const auto& channels = dect_channels(band);
     const uint64_t center_freq = dect_center_freq(band);
@@ -253,6 +297,14 @@ static int voice_follow_mode(IqSource& source,
             }
         );
 
+        nb.decoder->set_bfield_format(bfield_fmt);
+        if (!capture_ks_prefix.empty())
+            nb.decoder->start_ks_capture(capture_ks_prefix);
+        if (dsc_ck_len == 16)
+            nb.decoder->set_default_cipher_key_128(dsc_ck, 0x02, true);
+        else if (dsc_ck_len == 8)
+            nb.decoder->set_default_cipher_key(dsc_ck, true);
+
         nb.receiver = std::make_unique<PacketReceiver>(
             [&](const ReceivedPacket& pkt) {
                 ++nb.packets_seen;
@@ -260,6 +312,7 @@ static int voice_follow_mode(IqSource& source,
             },
             [&](int rx_id) { nb.decoder->notify_lost(rx_id); }
         );
+        nb.receiver->set_d80_enabled(d80_mode);
 
         uint64_t freq = channels[ch_idx].freq_hz;
         if (!source.set_sample_rate(SAMPLE_RATE) ||
@@ -341,15 +394,19 @@ static int voice_follow_mode(IqSource& source,
             if (nb.part_count == 0) {
                 std::printf("  Waiting for DECT sync...\n");
             } else {
-                std::printf("  %-12s  %-4s  %-6s  %-4s  %-5s  %-8s  %-6s  %-10s  %-10s  %-8s\n",
-                            "ID", "Type", "Voice", "Qt", "Slot", "Pkts", "CRC%", "Decoded", "XCRC Fail", "Skipped");
-                std::printf("  %-12s  %-4s  %-6s  %-4s  %-5s  %-8s  %-6s  %-10s  %-10s  %-8s\n",
-                            "────────────", "────", "──────", "────", "─────", "────────", "──────",
-                            "──────────", "──────────", "────────");
+                std::printf("  %-12s  %-4s  %-6s  %-4s  %-5s  %-8s  %-10s  %-8s  %-6s  %-10s  %-10s  %-8s\n",
+                            "ID", "Type", "Voice", "Qt", "Slot", "MFN", "Sec", "Pkts", "CRC%", "Decoded", "XCRC Fail", "Skipped");
+                std::printf("  %-12s  %-4s  %-6s  %-4s  %-5s  %-8s  %-10s  %-8s  %-6s  %-10s  %-10s  %-8s\n",
+                            "────────────", "────", "──────", "────", "─────", "────────", "──────────",
+                            "────────", "──────", "──────────", "──────────", "────────");
                 for (int i = 0; i < nb.part_count; ++i) {
                     const auto& p = nb.parts[i];
                     int crc_pct = (p.packets_ok + p.packets_bad_crc > 0)
                         ? (int)(100 * p.packets_ok / (p.packets_ok + p.packets_bad_crc)) : 0;
+                    char mfn_buf[12];
+                    if (p.mfn_synced) std::snprintf(mfn_buf, sizeof(mfn_buf), "0x%06X", p.multiframe_num);
+                    else std::snprintf(mfn_buf, sizeof(mfn_buf), "-");
+                    std::string sec = format_sec_caps(p);
                     std::printf("  %-12s  %-4s  ",
                                 p.part_id_valid ? p.part_id_hex().c_str() : "??????????",
                                 p.type_str().c_str());
@@ -357,9 +414,11 @@ static int voice_follow_mode(IqSource& source,
                         std::printf("\x1b[32m%-6s\x1b[0m  ", "YES");
                     else
                         std::printf("%-6s  ", "no");
-                    std::printf("%-4s  %-5d  %-8llu  %-6d  %-10llu  %-10llu  %-8llu\n",
+                    std::printf("%-4s  %-5d  %-8s  %-10s  %-8llu  %-6d  %-10llu  %-10llu  %-8llu\n",
                                 p.qt_synced ? "YES" : "no",
                                 p.slot,
+                                mfn_buf,
+                                sec.c_str(),
                                 (unsigned long long)p.packets_ok,
                                 crc_pct,
                                 (unsigned long long)p.voice_frames_ok,
@@ -472,7 +531,10 @@ struct ScanContext {
     int            cur_channel  = -1;
     uint64_t       packets_seen = 0;
 
-    ScanContext(int channel, uint64_t freq_hz, AudioOutput* audio = nullptr)
+    ScanContext(int channel, uint64_t freq_hz, AudioOutput* audio = nullptr,
+                int dsc_ck_len = 0, const uint8_t dsc_ck[16] = nullptr,
+                uint8_t bfield_fmt = 0, const std::string& capture_ks_prefix = "",
+                bool d80_mode = false)
         : receiver(
             [this](const ReceivedPacket& pkt) {
                 ++packets_seen;
@@ -487,7 +549,16 @@ struct ScanContext {
             }
           )
         , audio_out(audio), cur_freq_hz(freq_hz), cur_channel(channel)
-    {}
+    {
+        receiver.set_d80_enabled(d80_mode);
+        decoder.set_bfield_format(bfield_fmt);
+        if (!capture_ks_prefix.empty())
+            decoder.start_ks_capture(capture_ks_prefix);
+        if (dsc_ck_len == 16 && dsc_ck)
+            decoder.set_default_cipher_key_128(dsc_ck, 0x02, true);
+        else if (dsc_ck_len == 8 && dsc_ck)
+            decoder.set_default_cipher_key(dsc_ck, true);
+    }
 
     void print_parts(const PartInfo* parts, int count) {
         std::lock_guard<std::mutex> lock(print_mutex);
@@ -497,11 +568,13 @@ struct ScanContext {
             const PartInfo& p = parts[i];
             int crc_pct = (p.packets_ok + p.packets_bad_crc > 0)
                 ? (int)(100 * p.packets_ok / (p.packets_ok + p.packets_bad_crc)) : 0;
-            std::printf("    rx%d  ID: %-10s  Type: %-3s  Voice: %-3s"
+            std::string sec = format_sec_caps(p);
+            std::printf("    rx%d  ID: %-10s  Type: %-3s  Voice: %-3s  Sec: %-8s"
                         "  Pkts: %4llu  CRC ok: %3d%%\n",
                         p.rx_id,
                         p.part_id_valid ? p.part_id_hex().c_str() : "??????????",
                         p.type_str().c_str(), p.voice_present ? "YES" : "no",
+                        sec.c_str(),
                         (unsigned long long)p.packets_ok, crc_pct);
         }
         std::fflush(stdout);
@@ -531,6 +604,11 @@ static void print_usage(const char* prog) {
         "  -d <secs>  Dwell time per channel, seconds (default: 3)\n"
         "  -l         Loop continuously until Ctrl-C\n"
         "  -e         EU band (1880 MHz) instead of US (1920 MHz)\n"
+        "  -k <hex>   64-bit DSC Cipher Key (CK, 16 hex chars)\n"
+        "  --dck-key <hex>      64-bit DCK (16 hex chars, auto-reversed) or 128-bit DSC2 key\n"
+        "  --bfield-fmt <0|1|2> B-field format: 0=unprotected (default), 1=single, 2=multi\n"
+        "  --d80              Enable Double-Slot (D80, 868-bit) reception & decryption\n"
+        "  --capture-ks <pfx>   Capture encrypted frames & keystream samples (<pfx>_frames/ks.bin)\n"
         "  -h         Show this help\n"
         "\nKeyboard (voice follow mode):\n"
         "  n          Next voice channel\n"
@@ -554,6 +632,11 @@ int main(int argc, char* argv[]) {
     bool       voice_en    = false;
     DectBand   band        = DectBand::US;
     SourceType source_type = SourceType::Auto;
+    int         dsc_ck_len        = 0;
+    uint8_t     dsc_ck[16]        = {};
+    uint8_t     bfield_fmt        = 0;
+    bool        d80_mode          = false;
+    std::string capture_ks_prefix;
 
     for (int i = 1; i < argc; ++i) {
         if      (strcmp(argv[i], "-S") == 0 && i+1 < argc) {
@@ -571,6 +654,30 @@ int main(int argc, char* argv[]) {
         else if (strcmp(argv[i], "-W") == 0)               wideband    = true;
         else if (strcmp(argv[i], "-V") == 0)               voice_en    = true;
         else if (strcmp(argv[i], "-e") == 0)               band        = DectBand::EU;
+        else if ((strcmp(argv[i], "-k") == 0 || strcmp(argv[i], "--dsc-key") == 0) && i+1 < argc) {
+            dsc_ck_len = parse_hex_key(argv[++i], dsc_ck, false);
+            if (dsc_ck_len == 0) {
+                std::fprintf(stderr, "Invalid hex CK (expected 16 hex chars for DSC or 32 for DSC2)\n");
+                return 1;
+            }
+        }
+        else if (strcmp(argv[i], "--dck-key") == 0 && i+1 < argc) {
+            dsc_ck_len = parse_hex_key(argv[++i], dsc_ck, true);
+            if (dsc_ck_len == 0) {
+                std::fprintf(stderr, "Invalid hex DCK (expected 16 hex chars for DSC or 32 for DSC2)\n");
+                return 1;
+            }
+        }
+        else if (strcmp(argv[i], "--bfield-fmt") == 0 && i+1 < argc) {
+            int f = atoi(argv[++i]);
+            bfield_fmt = (f >= 0 && f <= 2) ? static_cast<uint8_t>(f) : 0u;
+        }
+        else if (strcmp(argv[i], "--capture-ks") == 0 && i+1 < argc) {
+            capture_ks_prefix = argv[++i];
+        }
+        else if (strcmp(argv[i], "--d80") == 0) {
+            d80_mode = true;
+        }
         else if (strcmp(argv[i], "-h") == 0) { print_usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "Unknown option: %s\n", argv[i]); print_usage(argv[0]); return 1; }
     }
@@ -632,7 +739,8 @@ int main(int argc, char* argv[]) {
 
     // ── Default mode: voice follow ──
     if (!wideband && fixed_chan < 0) {
-        return voice_follow_mode(*source, lna_gain, vga_gain, amp_enable, band);
+        return voice_follow_mode(*source, lna_gain, vga_gain, amp_enable, band,
+                                 dsc_ck_len, dsc_ck, bfield_fmt, capture_ks_prefix, d80_mode);
     }
 
     // ── Legacy wideband monitor ──
@@ -728,7 +836,9 @@ int main(int argc, char* argv[]) {
             std::printf("Scanning channel %d  %s  (%d s)...\n",
                         chan.number, chan.label, dwell_secs);
             AudioOutput* aptr = (voice_en && scan_audio.is_running()) ? &scan_audio : nullptr;
-            ScanContext ctx(chan.number, chan.freq_hz, aptr);
+            ScanContext ctx(chan.number, chan.freq_hz, aptr,
+                            dsc_ck_len, dsc_ck_len > 0 ? dsc_ck : nullptr,
+                            bfield_fmt, capture_ks_prefix);
 
             if (!source->set_freq(chan.freq_hz) ||
                 !source->start([&ctx](const std::complex<float>* s, size_t n) {

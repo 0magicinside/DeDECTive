@@ -1,0 +1,85 @@
+name: Build & Test DeDECTive (DSC/DSC2)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake build-essential pkg-config \
+            libhackrf-dev libiio-dev \
+            libsdl2-dev libgl-dev libimgui-dev
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j
+
+      - name: Run DSC/DSAA Unit Tests
+        run: ./build/test_dsc_dsaa
+
+      - name: Upload Linux binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: dedective-linux-x64
+          path: |
+            build/dedective
+            build/dedective_gui
+            build/dsc_crack
+            build/test_dsc_dsaa
+          if-no-files-found: warn
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-hackrf
+            mingw-w64-x86_64-libiio
+
+      - name: Configure
+        run: cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build-win -j
+
+      - name: Run DSC/DSAA Unit Tests
+        run: ./build-win/test_dsc_dsaa.exe
+
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: dedective-windows-x64
+          path: |
+            build-win/dedective.exe
+            build-win/dedective_gui.exe
+            build-win/dsc_crack.exe
+            build-win/test_dsc_dsaa.exe
+            build-win/*.dll
+          if-no-files-found: warn
