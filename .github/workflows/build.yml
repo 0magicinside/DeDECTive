@@ -56,30 +56,31 @@ jobs:
           repository: greatscottgadgets/hackrf
           path: _deps/hackrf
 
-      - name: Setup MSYS2 MinGW-w64
+      - name: Setup MSYS2 UCRT64
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-libusb
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-libusb
+            mingw-w64-ucrt-x86_64-libiio
 
       - name: Build and install libhackrf
         run: |
           cmake -S _deps/hackrf/host/libhackrf -B _deps/hackrf-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=/mingw64 \
+            -DCMAKE_INSTALL_PREFIX=/ucrt64 \
             -DENABLE_SHARED_LIB=ON \
             -DENABLE_STATIC_LIB=OFF
           cmake --build _deps/hackrf-build -j
           cmake --install _deps/hackrf-build
           # libhackrf's WIN32 install puts import libs in bin/; mirror them into lib/ for CMake find_library
-          cp -f /mingw64/bin/libhackrf*.a /mingw64/lib/ 2>/dev/null || true
-          ls -la /mingw64/include/libhackrf /mingw64/lib/libhackrf* /mingw64/bin/libhackrf*
+          cp -f /ucrt64/bin/libhackrf*.a /ucrt64/lib/ 2>/dev/null || true
+          ls -la /ucrt64/include/libhackrf /ucrt64/lib/libhackrf* /ucrt64/bin/libhackrf*
 
       - name: Configure
         run: |
@@ -89,11 +90,11 @@ jobs:
       - name: Build
         run: cmake --build build-win -j
 
-      - name: Bundle MinGW, libusb and libhackrf DLLs
+      - name: Bundle UCRT64, libusb, libiio and libhackrf DLLs
         run: |
           for exe in build-win/dedective.exe build-win/dedective_gui.exe build-win/dsc_crack.exe build-win/test_dsc_dsaa.exe; do
             [ -f "$exe" ] || continue
-            ldd "$exe" | awk '/\/mingw64\/bin\// { print $3 }' | while read -r dll; do
+            ldd "$exe" | awk '/\/ucrt64\/bin\// { print $3 }' | while read -r dll; do
               cp -u "$dll" build-win/
             done
           done
