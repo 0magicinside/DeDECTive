@@ -109,6 +109,8 @@ set(CORE_SOURCES
     src/audio_output.cpp
     src/g72x.c
     src/g722_decode.c
+    src/dect_audit.c
+    src/dect_pcap.c
 )
 if(DEDECTIVE_WITH_DSC)
     list(APPEND CORE_SOURCES
@@ -248,6 +250,8 @@ if(BUILD_DSC_TESTS AND DEDECTIVE_WITH_DSC)
     add_executable(test_dsc_dsaa
         src/test_dsc_dsaa.c
         src/g722_decode.c
+        src/dect_audit.c
+        src/dect_pcap.c
         src/dsc_cipher.c
         src/dsc2_cipher.c
         src/dsc_collector.c

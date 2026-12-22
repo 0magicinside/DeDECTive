@@ -2,6 +2,8 @@
 #include "packet_receiver.h"
 #include "g72x.h"
 #include "g722_decoder.h"
+#include "dect_audit.h"
+#include "dect_pcap.h"
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -35,6 +37,11 @@ struct PartInfo {
     uint64_t voice_frames_ok; // B-field voice decode successes
     uint64_t voice_xcrc_fail; // B-field X-CRC failures
     uint64_t voice_skipped;   // skipped (qt not ready)
+
+    // Passive Security Audit & IV-Reuse diagnostics
+    int      security_level;  // 0..3 (0=open, 1=PT-auth, 2=voice-enc, 3=voice+sig-enc)
+    uint32_t iv_reuse_count;
+    bool     late_encryption;
 
     std::string part_id_hex() const;
     std::string type_str()    const { return (type == PartType::RFP) ? "RFP" : "PP"; }
@@ -87,6 +94,11 @@ public:
     void set_d80_callback(D80BfieldCallback cb) noexcept { on_d80_ = std::move(cb); }
     bool start_ks_capture(const std::string& prefix) noexcept;
     void stop_ks_capture() noexcept;
+    bool start_pcap_capture(const std::string& path, uint8_t channel = 0) noexcept;
+    void stop_pcap_capture() noexcept;
+    void set_pcap_channel(uint8_t channel) noexcept;
+    bool start_audit_log(const std::string& path) noexcept;
+    void stop_audit_log() noexcept;
 
     // Helper for ETSI EN 300 175-5 Clause 7.7.10 <<CIPHER-INFO>> octet 3
     static void parse_cipher_info_octet3(uint8_t octet3,
@@ -156,6 +168,9 @@ private:
         uint8_t  last_rand_f[8]    = {};
         bool     has_auth_res      = false;
         uint8_t  last_res1[4]      = {};
+        uint8_t  last_af[8]        = {};
+        bool     has_last_af       = false;
+        dect_audit_part_t audit    = {};
     };
 
     PartState parts_[MAX_PARTS];
@@ -176,6 +191,10 @@ private:
     dsc_collector_t ks_collector_         = {};
     FILE*           auth_log_fp_          = nullptr;
 #endif
+    bool            pcap_active_          = false;
+    dect_pcap_t     pcap_                 = {};
+    uint8_t         pcap_channel_         = 0;
+    FILE*           audit_log_fp_         = nullptr;
 
     PartCallback  on_update_;
     VoiceCallback     on_voice_;

@@ -179,7 +179,8 @@ static int voice_follow_mode(IqSource& source,
                              uint32_t lna_gain, uint32_t vga_gain,
                              bool amp_enable, DectBand band,
                              int dsc_ck_len, const uint8_t dsc_ck[16],
-                             uint8_t bfield_fmt, const std::string& capture_ks_prefix, bool d80_mode)
+                             uint8_t bfield_fmt, const std::string& capture_ks_prefix, bool d80_mode,
+                             const std::string& pcap_path, const std::string& audit_log_path)
 {
     const auto& channels = dect_channels(band);
     const uint64_t center_freq = dect_center_freq(band);
@@ -300,6 +301,10 @@ static int voice_follow_mode(IqSource& source,
         nb.decoder->set_bfield_format(bfield_fmt);
         if (!capture_ks_prefix.empty())
             nb.decoder->start_ks_capture(capture_ks_prefix);
+        if (!pcap_path.empty())
+            nb.decoder->start_pcap_capture(pcap_path, static_cast<uint8_t>(channels[ch_idx].number));
+        if (!audit_log_path.empty())
+            nb.decoder->start_audit_log(audit_log_path);
         if (dsc_ck_len == 16)
             nb.decoder->set_default_cipher_key_128(dsc_ck, 0x02, true);
         else if (dsc_ck_len == 8)
@@ -534,7 +539,8 @@ struct ScanContext {
     ScanContext(int channel, uint64_t freq_hz, AudioOutput* audio = nullptr,
                 int dsc_ck_len = 0, const uint8_t dsc_ck[16] = nullptr,
                 uint8_t bfield_fmt = 0, const std::string& capture_ks_prefix = "",
-                bool d80_mode = false)
+                bool d80_mode = false, const std::string& pcap_path = "",
+                const std::string& audit_log_path = "")
         : receiver(
             [this](const ReceivedPacket& pkt) {
                 ++packets_seen;
@@ -554,6 +560,10 @@ struct ScanContext {
         decoder.set_bfield_format(bfield_fmt);
         if (!capture_ks_prefix.empty())
             decoder.start_ks_capture(capture_ks_prefix);
+        if (!pcap_path.empty())
+            decoder.start_pcap_capture(pcap_path, static_cast<uint8_t>(channel));
+        if (!audit_log_path.empty())
+            decoder.start_audit_log(audit_log_path);
         if (dsc_ck_len == 16 && dsc_ck)
             decoder.set_default_cipher_key_128(dsc_ck, 0x02, true);
         else if (dsc_ck_len == 8 && dsc_ck)
@@ -569,12 +579,15 @@ struct ScanContext {
             int crc_pct = (p.packets_ok + p.packets_bad_crc > 0)
                 ? (int)(100 * p.packets_ok / (p.packets_ok + p.packets_bad_crc)) : 0;
             std::string sec = format_sec_caps(p);
-            std::printf("    rx%d  ID: %-10s  Type: %-3s  Voice: %-3s  Sec: %-8s"
+            std::printf("    rx%d  ID: %-10s  Type: %-3s  Voice: %-3s  Sec: %-8s  Lvl:%d%s%s"
                         "  Pkts: %4llu  CRC ok: %3d%%\n",
                         p.rx_id,
                         p.part_id_valid ? p.part_id_hex().c_str() : "??????????",
                         p.type_str().c_str(), p.voice_present ? "YES" : "no",
                         sec.c_str(),
+                        p.security_level,
+                        p.late_encryption ? " [LATE-ENC]" : "",
+                        p.iv_reuse_count ? " [IV-REUSE]" : "",
                         (unsigned long long)p.packets_ok, crc_pct);
         }
         std::fflush(stdout);
@@ -609,6 +622,8 @@ static void print_usage(const char* prog) {
         "  --bfield-fmt <0|1|2> B-field format: 0=unprotected (default), 1=single, 2=multi\n"
         "  --d80              Enable Double-Slot (D80, 868-bit) reception & decryption\n"
         "  --capture-ks <pfx>   Capture encrypted frames & keystream samples (<pfx>_frames/ks.bin)\n"
+        "  --pcap <file.pcap>   Export captured DECT packets to Wireshark PCAP\n"
+        "  --audit-log <file>   Write security audit (cleartext CC, Late-Enc, IV-reuse)\n"
         "  -h         Show this help\n"
         "\nKeyboard (voice follow mode):\n"
         "  n          Next voice channel\n"
@@ -637,6 +652,8 @@ int main(int argc, char* argv[]) {
     uint8_t     bfield_fmt        = 0;
     bool        d80_mode          = false;
     std::string capture_ks_prefix;
+    std::string pcap_path;
+    std::string audit_log_path;
 
     for (int i = 1; i < argc; ++i) {
         if      (strcmp(argv[i], "-S") == 0 && i+1 < argc) {
@@ -674,6 +691,12 @@ int main(int argc, char* argv[]) {
         }
         else if (strcmp(argv[i], "--capture-ks") == 0 && i+1 < argc) {
             capture_ks_prefix = argv[++i];
+        }
+        else if (strcmp(argv[i], "--pcap") == 0 && i+1 < argc) {
+            pcap_path = argv[++i];
+        }
+        else if (strcmp(argv[i], "--audit-log") == 0 && i+1 < argc) {
+            audit_log_path = argv[++i];
         }
         else if (strcmp(argv[i], "--d80") == 0) {
             d80_mode = true;
@@ -740,7 +763,7 @@ int main(int argc, char* argv[]) {
     // ── Default mode: voice follow ──
     if (!wideband && fixed_chan < 0) {
         return voice_follow_mode(*source, lna_gain, vga_gain, amp_enable, band,
-                                 dsc_ck_len, dsc_ck, bfield_fmt, capture_ks_prefix, d80_mode);
+                                 dsc_ck_len, dsc_ck, bfield_fmt, capture_ks_prefix, d80_mode, pcap_path, audit_log_path);
     }
 
     // ── Legacy wideband monitor ──
@@ -838,7 +861,7 @@ int main(int argc, char* argv[]) {
             AudioOutput* aptr = (voice_en && scan_audio.is_running()) ? &scan_audio : nullptr;
             ScanContext ctx(chan.number, chan.freq_hz, aptr,
                             dsc_ck_len, dsc_ck_len > 0 ? dsc_ck : nullptr,
-                            bfield_fmt, capture_ks_prefix);
+                            bfield_fmt, capture_ks_prefix, d80_mode, pcap_path, audit_log_path);
 
             if (!source->set_freq(chan.freq_hz) ||
                 !source->start([&ctx](const std::complex<float>* s, size_t n) {

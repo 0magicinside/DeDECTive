@@ -7,6 +7,8 @@
 #include "dsc2_cipher.h"
 #include "dsc_solver.h"
 #include "g722_decoder.h"
+#include "dect_audit.h"
+#include "dect_pcap.h"
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -138,6 +140,28 @@ int main(void) {
     CHECK(g722_out == 80);
     g722_decoder_destroy(g722);
     printf("[PASS] G.722 8-kHz wideband decoder (80 bytes -> %d PCM samples)\n", g722_out);
+
+    /* 10. DECT Security Audit (CC cleartext, Late Encryption, IV-Reuse) & PCAP writer */
+    dect_audit_part_t aud;
+    dect_audit_init(&aud);
+    aud.saw_pt_auth = true;
+    uint8_t cc_info[] = { 0x03, 0x7B, 0x2C, 0x05, 0x32, 0x35, 0x37, 0x31, 0x33 };
+    dect_audit_inspect_cc_nwk(&aud, cc_info, sizeof(cc_info), false, NULL, 0);
+    CHECK(strcmp(aud.last_dialed_digits, "25713") == 0);
+    CHECK(dect_audit_on_cipher_enabled(&aud, NULL, 0) == true);
+    CHECK(dect_audit_security_level(&aud) == 2);
+    CHECK(dect_audit_check_iv(&aud, 0x123456ULL, 0, NULL, 0) == false);
+    CHECK(dect_audit_check_iv(&aud, 0x123456ULL, 0, NULL, 0) == true);
+    CHECK(aud.iv_reuse_count == 1);
+
+    dect_pcap_t pcap_t;
+    CHECK(dect_pcap_open(&pcap_t, "test_dect_out.pcap"));
+    uint8_t af_t[8] = {0x6E, 0x01, 0x1F, 0xD5, 0x18, 0x28, 0x00, 0x00};
+    uint8_t bf_t[40] = {0};
+    CHECK(dect_pcap_write_packet(&pcap_t, false, 26, 0, 7, af_t, bf_t, 40, 0));
+    dect_pcap_close(&pcap_t);
+    remove("test_dect_out.pcap");
+    printf("[PASS] DECT Security Audit & Wireshark PCAP writer\n");
 
     return 0;
 }
