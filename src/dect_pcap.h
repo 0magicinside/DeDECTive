@@ -18,6 +18,9 @@ typedef struct {
 /* Open a libpcap file (DLT_EN10MB = 1, Ethernet-encapsulated DECT 0x2323) */
 bool dect_pcap_open(dect_pcap_t *pcap, const char *path);
 
+/* Open a libpcap file in append mode (writes global header only if file is new/empty) */
+bool dect_pcap_open_append(dect_pcap_t *pcap, const char *path);
+
 /* Close the libpcap file */
 void dect_pcap_close(dect_pcap_t *pcap);
 

@@ -64,6 +64,24 @@ bool dect_pcap_open(dect_pcap_t *pcap, const char *path) {
     return true;
 }
 
+bool dect_pcap_open_append(dect_pcap_t *pcap, const char *path) {
+    if (!pcap || !path || !path[0]) return false;
+    FILE *check = fopen(path, "rb");
+    bool has_header = false;
+    if (check) {
+        fseek(check, 0, SEEK_END);
+        long sz = ftell(check);
+        has_header = (sz >= (long)sizeof(pcap_hdr_t));
+        fclose(check);
+    }
+    if (!has_header) {
+        return dect_pcap_open(pcap, path);
+    }
+    memset(pcap, 0, sizeof(*pcap));
+    pcap->fp = fopen(path, "ab");
+    return pcap->fp != NULL;
+}
+
 void dect_pcap_close(dect_pcap_t *pcap) {
     if (!pcap) return;
     if (pcap->fp) {

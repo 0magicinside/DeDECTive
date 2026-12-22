@@ -42,6 +42,9 @@ typedef struct {
 bool dsc_collector_open(dsc_collector_t *col,
                         const char *frames_path,
                         const char *ks_path);
+bool dsc_collector_open_append(dsc_collector_t *col,
+                               const char *frames_path,
+                               const char *ks_path);
 void dsc_collector_close(dsc_collector_t *col);
 
 void dsc_collector_write_frame(dsc_collector_t *col,

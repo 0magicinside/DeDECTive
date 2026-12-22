@@ -298,13 +298,17 @@ static int voice_follow_mode(IqSource& source,
             }
         );
 
+        static bool capture_initialized = false;
+        bool append_capture = capture_initialized;
+        capture_initialized = true;
+
         nb.decoder->set_bfield_format(bfield_fmt);
         if (!capture_ks_prefix.empty())
-            nb.decoder->start_ks_capture(capture_ks_prefix);
+            nb.decoder->start_ks_capture(capture_ks_prefix, append_capture);
         if (!pcap_path.empty())
-            nb.decoder->start_pcap_capture(pcap_path, static_cast<uint8_t>(channels[ch_idx].number));
+            nb.decoder->start_pcap_capture(pcap_path, static_cast<uint8_t>(channels[ch_idx].number), append_capture);
         if (!audit_log_path.empty())
-            nb.decoder->start_audit_log(audit_log_path);
+            nb.decoder->start_audit_log(audit_log_path, append_capture);
         if (dsc_ck_len == 16)
             nb.decoder->set_default_cipher_key_128(dsc_ck, 0x02, true);
         else if (dsc_ck_len == 8)
@@ -540,7 +544,7 @@ struct ScanContext {
                 int dsc_ck_len = 0, const uint8_t dsc_ck[16] = nullptr,
                 uint8_t bfield_fmt = 0, const std::string& capture_ks_prefix = "",
                 bool d80_mode = false, const std::string& pcap_path = "",
-                const std::string& audit_log_path = "")
+                const std::string& audit_log_path = "", bool append_capture = false)
         : receiver(
             [this](const ReceivedPacket& pkt) {
                 ++packets_seen;
@@ -551,6 +555,7 @@ struct ScanContext {
         , decoder(
             [this](const PartInfo parts[], int count) { print_parts(parts, count); },
             [this](int rx_id, const int16_t* pcm, size_t count) {
+                (void)rx_id;
                 if (audio_out) audio_out->write_samples(pcm, count);
             }
           )
@@ -559,11 +564,11 @@ struct ScanContext {
         receiver.set_d80_enabled(d80_mode);
         decoder.set_bfield_format(bfield_fmt);
         if (!capture_ks_prefix.empty())
-            decoder.start_ks_capture(capture_ks_prefix);
+            decoder.start_ks_capture(capture_ks_prefix, append_capture);
         if (!pcap_path.empty())
-            decoder.start_pcap_capture(pcap_path, static_cast<uint8_t>(channel));
+            decoder.start_pcap_capture(pcap_path, static_cast<uint8_t>(channel), append_capture);
         if (!audit_log_path.empty())
-            decoder.start_audit_log(audit_log_path);
+            decoder.start_audit_log(audit_log_path, append_capture);
         if (dsc_ck_len == 16 && dsc_ck)
             decoder.set_default_cipher_key_128(dsc_ck, 0x02, true);
         else if (dsc_ck_len == 8 && dsc_ck)
@@ -853,15 +858,19 @@ int main(int argc, char* argv[]) {
     if (voice_en && scan_audio.start())
         std::printf("Voice decode enabled\n");
 
+    bool scan_capture_initialized = false;
     do {
         for (auto& chan : scan_list) {
             if (!g_running) break;
             std::printf("Scanning channel %d  %s  (%d s)...\n",
                         chan.number, chan.label, dwell_secs);
             AudioOutput* aptr = (voice_en && scan_audio.is_running()) ? &scan_audio : nullptr;
+            bool append_capture = scan_capture_initialized;
+            scan_capture_initialized = true;
             ScanContext ctx(chan.number, chan.freq_hz, aptr,
                             dsc_ck_len, dsc_ck_len > 0 ? dsc_ck : nullptr,
-                            bfield_fmt, capture_ks_prefix, d80_mode, pcap_path, audit_log_path);
+                            bfield_fmt, capture_ks_prefix, d80_mode, pcap_path, audit_log_path,
+                            append_capture);
 
             if (!source->set_freq(chan.freq_hz) ||
                 !source->start([&ctx](const std::complex<float>* s, size_t n) {

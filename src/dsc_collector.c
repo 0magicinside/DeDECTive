@@ -21,23 +21,36 @@ static const uint8_t k_scrt[8][31] = {
      0x77,0x9A,0x42,0xBB,0x10,0xCB,0x7A,0x89,0xDE,0x69,0x0A,0xEC,0x43,0x2D,0xEA,0x27},
 };
 
-bool dsc_collector_open(dsc_collector_t *col,
-                        const char *frames_path,
-                        const char *ks_path) {
+static bool dsc_collector_open_mode(dsc_collector_t *col,
+                                    const char *frames_path,
+                                    const char *ks_path,
+                                    const char *mode) {
     if (!col) return false;
     memset(col, 0, sizeof(*col));
     if (frames_path) {
-        col->frames_fp = fopen(frames_path, "wb");
+        col->frames_fp = fopen(frames_path, mode);
         if (!col->frames_fp) return false;
     }
     if (ks_path) {
-        col->ks_fp = fopen(ks_path, "wb");
+        col->ks_fp = fopen(ks_path, mode);
         if (!col->ks_fp) {
             dsc_collector_close(col);
             return false;
         }
     }
     return true;
+}
+
+bool dsc_collector_open(dsc_collector_t *col,
+                        const char *frames_path,
+                        const char *ks_path) {
+    return dsc_collector_open_mode(col, frames_path, ks_path, "wb");
+}
+
+bool dsc_collector_open_append(dsc_collector_t *col,
+                               const char *frames_path,
+                               const char *ks_path) {
+    return dsc_collector_open_mode(col, frames_path, ks_path, "ab");
 }
 
 void dsc_collector_close(dsc_collector_t *col) {

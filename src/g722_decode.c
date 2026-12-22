@@ -242,14 +242,14 @@ int g722_decode(G722_DEC_CTX *s, const uint8_t g722_data[], int len, int16_t amp
 
         if (s->itu_test_mode)
         {
-            amp[outlen++] = (int16_t) (rlow << 1);
-            amp[outlen++] = (int16_t) (rhigh << 1);
+            amp[outlen++] = (int16_t) (rlow * 2);
+            amp[outlen++] = (int16_t) (rhigh * 2);
         }
         else
         {
             if (s->eight_k)
             {
-                amp[outlen++] = (int16_t) (rlow << 1);
+                amp[outlen++] = (int16_t) (rlow * 2);
             }
             else
             {

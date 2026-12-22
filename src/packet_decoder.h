@@ -92,12 +92,12 @@ public:
     void clear_default_cipher_key() noexcept;
     void set_bfield_format(uint8_t fmt) noexcept; // 0=unprotected, 1=singlesubfield, 2=multisubfield
     void set_d80_callback(D80BfieldCallback cb) noexcept { on_d80_ = std::move(cb); }
-    bool start_ks_capture(const std::string& prefix) noexcept;
+    bool start_ks_capture(const std::string& prefix, bool append = false) noexcept;
     void stop_ks_capture() noexcept;
-    bool start_pcap_capture(const std::string& path, uint8_t channel = 0) noexcept;
+    bool start_pcap_capture(const std::string& path, uint8_t channel = 0, bool append = false) noexcept;
     void stop_pcap_capture() noexcept;
     void set_pcap_channel(uint8_t channel) noexcept;
-    bool start_audit_log(const std::string& path) noexcept;
+    bool start_audit_log(const std::string& path, bool append = false) noexcept;
     void stop_audit_log() noexcept;
 
     // Helper for ETSI EN 300 175-5 Clause 7.7.10 <<CIPHER-INFO>> octet 3

@@ -52,8 +52,8 @@ PacketDecoder::PacketDecoder(PartCallback on_update, VoiceCallback on_voice)
     : on_update_(std::move(on_update)),
       on_voice_(std::move(on_voice))
 {
-    memset(parts_, 0, sizeof(parts_));
     for (auto& p : parts_) {
+        p = PartState{};
         p.pair_rx_id = -1;
         g72x_init_state(&p.g721_state);
     }
@@ -75,20 +75,24 @@ void PacketDecoder::set_bfield_format(uint8_t fmt) noexcept {
     bfield_format_ = (fmt <= 2u) ? fmt : 0u;
 }
 
-bool PacketDecoder::start_ks_capture(const std::string& prefix) noexcept {
+bool PacketDecoder::start_ks_capture(const std::string& prefix, bool append) noexcept {
 #ifdef DEDECTIVE_WITH_DSC
     stop_ks_capture();
     if (prefix.empty()) return false;
     std::string frames_p = prefix + "_frames.bin";
     std::string ks_p     = prefix + "_ks.bin";
-    if (dsc_collector_open(&ks_collector_, frames_p.c_str(), ks_p.c_str())) {
+    bool opened = append
+        ? dsc_collector_open_append(&ks_collector_, frames_p.c_str(), ks_p.c_str())
+        : dsc_collector_open(&ks_collector_, frames_p.c_str(), ks_p.c_str());
+    if (opened) {
         std::string auth_p = prefix + "_auth.txt";
-        auth_log_fp_ = std::fopen(auth_p.c_str(), "w");
+        auth_log_fp_ = std::fopen(auth_p.c_str(), append ? "a" : "w");
         ks_capture_active_ = true;
         return true;
     }
 #else
     (void)prefix;
+    (void)append;
 #endif
     return false;
 }
@@ -106,10 +110,13 @@ void PacketDecoder::stop_ks_capture() noexcept {
 #endif
 }
 
-bool PacketDecoder::start_pcap_capture(const std::string& path, uint8_t channel) noexcept {
+bool PacketDecoder::start_pcap_capture(const std::string& path, uint8_t channel, bool append) noexcept {
     stop_pcap_capture();
     pcap_channel_ = channel;
-    if (dect_pcap_open(&pcap_, path.c_str())) {
+    bool opened = append
+        ? dect_pcap_open_append(&pcap_, path.c_str())
+        : dect_pcap_open(&pcap_, path.c_str());
+    if (opened) {
         pcap_active_ = true;
         return true;
     }
@@ -127,10 +134,10 @@ void PacketDecoder::set_pcap_channel(uint8_t channel) noexcept {
     pcap_channel_ = channel;
 }
 
-bool PacketDecoder::start_audit_log(const std::string& path) noexcept {
+bool PacketDecoder::start_audit_log(const std::string& path, bool append) noexcept {
     stop_audit_log();
     if (path.empty()) return false;
-    audit_log_fp_ = std::fopen(path.c_str(), "w");
+    audit_log_fp_ = std::fopen(path.c_str(), append ? "a" : "w");
     return audit_log_fp_ != nullptr;
 }
 
@@ -507,7 +514,7 @@ bool PacketDecoder::decode_afield(const uint8_t* bits, uint16_t bit_len, int rx_
 
 void PacketDecoder::feed_cchannel_segment(int rx_id, const uint8_t seg[5]) noexcept {
     PartState& ps = parts_[rx_id];
-    if (ps.c_len + 5 > sizeof(ps.c_buf)) {
+    if (static_cast<size_t>(ps.c_len) + 5u > sizeof(ps.c_buf)) {
         // Slide window by 5 bytes
         memmove(ps.c_buf, ps.c_buf + 5, sizeof(ps.c_buf) - 5);
         ps.c_len = sizeof(ps.c_buf) - 5;
@@ -728,23 +735,55 @@ void PacketDecoder::feed_cchannel_segment(int rx_id, const uint8_t seg[5]) noexc
 
 void PacketDecoder::decode_bfield(const uint8_t* bits, uint16_t bit_len, int rx_id) noexcept {
     PartState& ps = parts_[rx_id];
+    if (!ps.active) return;
     bool is_d80 = (bit_len >= D80_D_FIELD_BITS);
-    if (!is_d80 && !on_voice_) return;
-    if (is_d80 && !on_d80_ && !on_voice_) return;
-    if (!ps.active || (!is_d80 && !ps.voice_present)) return;
-
-    // Must have Qt sync for correct frame_number — without it, descrambling
-    // produces garbage that corrupts G.721 state irreversibly.
-    if (!ps.qt_rcvd) {
-        ++ps.voice_skipped;
-        return;
-    }
 
     // Authoritative parameters (use paired RFP when available)
     const PartState* auth = &ps;
     if (ps.type == PartType::PP && ps.pair_rx_id >= 0)
         auth = &parts_[ps.pair_rx_id];
     uint8_t fn = auth->frame_number;
+
+    // Export signaling/idle packets to PCAP even when no voice channel is active
+    if (!is_d80 && !ps.voice_present) {
+        if (pcap_active_ && ps.has_last_af) {
+            uint8_t b_raw[40] = {};
+            for (int i = 0; i < 320; ++i)
+                b_raw[i >> 3] = (b_raw[i >> 3] << 1) | (bits[64 + i] & 1);
+            uint8_t x_raw = static_cast<uint8_t>(
+                ((bits[384] & 1) << 3) | ((bits[385] & 1) << 2) |
+                ((bits[386] & 1) << 1) |  (bits[387] & 1));
+            dect_pcap_write_packet(&pcap_, ps.type == PartType::PP, pcap_channel_, ps.slot, fn,
+                                   ps.last_af, b_raw, 40, x_raw);
+        }
+        return;
+    }
+
+    if (!is_d80 && !on_voice_ && !pcap_active_
+#ifdef DEDECTIVE_WITH_DSC
+        && !ks_capture_active_
+#endif
+    ) return;
+    if (is_d80 && !on_d80_ && !on_voice_ && !pcap_active_) return;
+
+    // Must have Qt sync for correct frame_number — without it, descrambling
+    // produces garbage that corrupts G.721 state irreversibly.
+    if (!ps.qt_rcvd) {
+        ++ps.voice_skipped;
+        if (pcap_active_ && ps.has_last_af) {
+            size_t blen = is_d80 ? 100u : 40u;
+            uint8_t b_raw[100] = {};
+            for (size_t i = 0; i < blen * 8u; ++i)
+                b_raw[i >> 3] = (b_raw[i >> 3] << 1) | (bits[64 + i] & 1);
+            size_t xoff = is_d80 ? 864u : 384u;
+            uint8_t x_raw = static_cast<uint8_t>(
+                ((bits[xoff] & 1) << 3) | ((bits[xoff + 1] & 1) << 2) |
+                ((bits[xoff + 2] & 1) << 1) | (bits[xoff + 3] & 1));
+            dect_pcap_write_packet(&pcap_, ps.type == PartType::PP, pcap_channel_, ps.slot, fn,
+                                   ps.last_af, b_raw, blen, x_raw);
+        }
+        return;
+    }
 
     if (is_d80) {
         // Pack 800 B-field bits (1-bit-per-byte) into 100 bytes
@@ -775,14 +814,7 @@ void PacketDecoder::decode_bfield(const uint8_t* bits, uint16_t bit_len, int rx_
                 ps.log_dirty = true;
             }
         }
-        if (auth->cipher_active && auth->mfn_synced) {
-        uint64_t iv_aud = dsc_build_iv_basic(fn, auth->multiframe_number);
-        uint8_t  dir_aud = (ps.type == PartType::PP) ? 1u : 0u;
-        if (dect_audit_check_iv(&ps.audit, iv_aud, dir_aud, audit_log_fp_, rx_id)) {
-            ps.log_dirty = true;
-        }
-    }
-    if (auth->has_ck && auth->cipher_active && auth->mfn_synced) {
+        if (auth->has_ck && auth->cipher_active && auth->mfn_synced) {
             uint8_t ks80[DSC_D80_KEYSTREAM_BYTES];
             bool use_dsc2 = (auth->cipher_algo == 0x02) ||
                             (auth->cipher_algo == 0 && auth->ck_len == DSC2_KEY_BYTES);
@@ -861,11 +893,13 @@ void PacketDecoder::decode_bfield(const uint8_t* bits, uint16_t bit_len, int rx_
     uint8_t xcrc = calc_xcrc(b_field);
     if (xcrc != x_received) {
         ++ps.voice_xcrc_fail;
-        int16_t pcm[80];
-        for (int i = 0; i < 80; ++i)
-            pcm[i] = static_cast<int16_t>(
-                g721_decoder(0, AUDIO_ENCODING_LINEAR, &ps.g721_state));
-        on_voice_(rx_id, pcm, 80);
+        if (on_voice_) {
+            int16_t pcm[80];
+            for (int i = 0; i < 80; ++i)
+                pcm[i] = static_cast<int16_t>(
+                    g721_decoder(0, AUDIO_ENCODING_LINEAR, &ps.g721_state));
+            on_voice_(rx_id, pcm, 80);
+        }
         return;
     }
 
@@ -873,6 +907,13 @@ void PacketDecoder::decode_bfield(const uint8_t* bits, uint16_t bit_len, int rx_
 
 #ifdef DEDECTIVE_WITH_DSC
     uint8_t b_plain[DSC_BFIELD_BYTES] = {};
+    if (auth->cipher_active && auth->mfn_synced) {
+        uint64_t iv_aud = dsc_build_iv_basic(fn, auth->multiframe_number);
+        uint8_t  dir_aud = (ps.type == PartType::PP) ? 1u : 0u;
+        if (dect_audit_check_iv(&ps.audit, iv_aud, dir_aud, audit_log_fp_, rx_id)) {
+            ps.log_dirty = true;
+        }
+    }
     if (auth->has_ck && auth->cipher_active && auth->mfn_synced) {
         uint8_t ks[DSC_KEYSTREAM_BYTES];
         bool use_dsc2 = (auth->cipher_algo == 0x02) ||
@@ -916,18 +957,20 @@ void PacketDecoder::decode_bfield(const uint8_t* bits, uint16_t bit_len, int rx_
                                ps.last_af, b_for_descramble, 40, x_received);
     }
 
-    // Descramble B-field -> 80 G.721 ADPCM nibbles
-    uint8_t nibbles[80];
-    descramble(b_for_descramble, nibbles, fn);
+    if (on_voice_) {
+        // Descramble B-field -> 80 G.721 ADPCM nibbles
+        uint8_t nibbles[80];
+        descramble(b_for_descramble, nibbles, fn);
 
-    // Decode G.721 ADPCM -> PCM
-    int16_t pcm[80];
-    for (int i = 0; i < 80; ++i)
-        pcm[i] = static_cast<int16_t>(
-            g721_decoder(nibbles[i], AUDIO_ENCODING_LINEAR, &ps.g721_state));
+        // Decode G.721 ADPCM -> PCM
+        int16_t pcm[80];
+        for (int i = 0; i < 80; ++i)
+            pcm[i] = static_cast<int16_t>(
+                g721_decoder(nibbles[i], AUDIO_ENCODING_LINEAR, &ps.g721_state));
 
-    ++ps.voice_frames_ok;
-    on_voice_(rx_id, pcm, 80);
+        ++ps.voice_frames_ok;
+        on_voice_(rx_id, pcm, 80);
+    }
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────
@@ -1126,7 +1169,7 @@ void PacketDecoder::notify_lost(int rx_id) noexcept {
     if (ps.g722_state) {
         g722_decoder_destroy(ps.g722_state);
     }
-    memset(&ps, 0, sizeof(ps));
+    ps = PartState{};
     ps.pair_rx_id = -1;
     ps.g722_state = nullptr;
     g72x_init_state(&ps.g721_state);
