@@ -54,11 +54,20 @@ struct GuiState {
     char  dsc_key_hex[32] = "";
     bool  dsc_key_is_dck  = false;
     std::string dsc_key_status;
+    bool  d80_enabled        = false;
+    int   bfield_fmt         = 0;
+    char  pcap_path[128]     = "capture.pcap";
+    bool  pcap_active        = false;
+    char  audit_log_path[128]= "audit.txt";
+    bool  audit_log_active   = false;
+    char  ks_prefix[128]     = "dsc_cap";
+    bool  ks_capture_active  = false;
 };
 
 // Narrowband state: single-channel decode pipeline
 struct NarrowbandContext {
-    std::atomic<bool>              stopped{false};
+    std::atomic<bool>                stopped{false};
+    std::mutex                       decoder_mutex; // protects receiver & decoder across USB/GUI threads
     PhaseDiff                        phase_diff;
     DCBlocker                        dc_blocker;
     std::unique_ptr<PacketReceiver>  receiver;
@@ -81,6 +90,8 @@ struct NarrowbandContext {
 struct CaptureController {
     std::unique_ptr<IqSource> source;
     std::unique_ptr<Scanner>  scanner;
+    std::atomic<bool>         wb_stopped{false};
+    std::mutex                scanner_mutex;
     AudioOutput               audio;
     SourceType                desired_source = SourceType::Auto;
     bool             device_open = false;
@@ -92,12 +103,24 @@ struct CaptureController {
     DectBand         active_band = DectBand::US;
     std::string      last_error;
 
-    // Narrowband state
+    // Narrowband state & options
     NarrowbandContext nb;
-    int      dsc_ck_len  = 0;
-    uint8_t  dsc_ck[16]  = {};
+    int         dsc_ck_len          = 0;
+    uint8_t     dsc_ck[16]          = {};
+    bool        d80_enabled         = false;
+    uint8_t     bfield_fmt          = 0;
+    std::string pcap_path;
+    bool        pcap_enabled        = false;
+    bool        pcap_initialized    = false;
+    std::string audit_log_path;
+    bool        audit_log_enabled   = false;
+    bool        audit_initialized   = false;
+    std::string ks_prefix;
+    bool        ks_capture_enabled  = false;
+    bool        ks_initialized      = false;
 
     void set_dsc_key(const uint8_t ck[16], int len) {
+        std::lock_guard<std::mutex> lock(nb.decoder_mutex);
         std::memcpy(dsc_ck, ck, 16);
         dsc_ck_len = len;
         if (nb.decoder) {
@@ -107,9 +130,76 @@ struct CaptureController {
     }
 
     void clear_dsc_key() {
+        std::lock_guard<std::mutex> lock(nb.decoder_mutex);
         std::memset(dsc_ck, 0, sizeof(dsc_ck));
         dsc_ck_len = 0;
         if (nb.decoder) nb.decoder->clear_default_cipher_key();
+    }
+
+    void set_d80_enabled(bool enabled) {
+        std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+        d80_enabled = enabled;
+        if (nb.receiver) nb.receiver->set_d80_enabled(enabled);
+    }
+
+    void set_bfield_format(uint8_t fmt) {
+        std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+        bfield_fmt = (fmt <= 2u) ? fmt : 0u;
+        if (nb.decoder) nb.decoder->set_bfield_format(bfield_fmt);
+    }
+
+    bool set_pcap_capture(bool enabled, const std::string& path) {
+        std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+        pcap_enabled = enabled && !path.empty();
+        pcap_path = path;
+        if (!pcap_enabled) {
+            pcap_initialized = false;
+            if (nb.decoder) nb.decoder->stop_pcap_capture();
+            return false;
+        }
+        if (nb.decoder) {
+            const auto& channels = dect_channels(active_band);
+            uint8_t ch = (nb.channel_index >= 0 && nb.channel_index < static_cast<int>(channels.size()))
+                         ? static_cast<uint8_t>(channels[nb.channel_index].number) : 0u;
+            bool ok = nb.decoder->start_pcap_capture(pcap_path, ch, pcap_initialized);
+            if (ok) pcap_initialized = true;
+            return ok;
+        }
+        return true;
+    }
+
+    bool set_audit_log(bool enabled, const std::string& path) {
+        std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+        audit_log_enabled = enabled && !path.empty();
+        audit_log_path = path;
+        if (!audit_log_enabled) {
+            audit_initialized = false;
+            if (nb.decoder) nb.decoder->stop_audit_log();
+            return false;
+        }
+        if (nb.decoder) {
+            bool ok = nb.decoder->start_audit_log(audit_log_path, audit_initialized);
+            if (ok) audit_initialized = true;
+            return ok;
+        }
+        return true;
+    }
+
+    bool set_ks_capture(bool enabled, const std::string& prefix) {
+        std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+        ks_capture_enabled = enabled && !prefix.empty();
+        ks_prefix = prefix;
+        if (!ks_capture_enabled) {
+            ks_initialized = false;
+            if (nb.decoder) nb.decoder->stop_ks_capture();
+            return false;
+        }
+        if (nb.decoder) {
+            bool ok = nb.decoder->start_ks_capture(ks_prefix, ks_initialized);
+            if (ok) ks_initialized = true;
+            return ok;
+        }
+        return true;
     }
 
     const char* source_name() const { return source ? source->name() : "-"; }
@@ -143,9 +233,15 @@ struct CaptureController {
                 return false;
             }
 
-            scanner = std::move(monitor);
+            {
+                std::lock_guard<std::mutex> lock(scanner_mutex);
+                scanner = std::move(monitor);
+            }
+            wb_stopped.store(false, std::memory_order_release);
             if (!source->start([this](const std::complex<float>* samples, size_t n) {
-                    scanner->ingest(samples, n);
+                    if (wb_stopped.load(std::memory_order_acquire)) return;
+                    std::lock_guard<std::mutex> lock(scanner_mutex);
+                    if (scanner) scanner->ingest(samples, n);
                 })) {
                 last_error = source->last_error();
                 return false;
@@ -164,6 +260,7 @@ struct CaptureController {
                 last_error = source->last_error();
                 return false;
             }
+            std::lock_guard<std::mutex> lock(scanner_mutex);
             scanner = std::move(hopper);
         }
 
@@ -189,57 +286,74 @@ struct CaptureController {
         nb.dc_blocker.reset();
         nb.mix_first_rx_id = -1;
 
-        nb.decoder = std::make_unique<PacketDecoder>(
-            // on_update: snapshot parts for GUI
-            [this](const PartInfo parts[], int count) {
-                std::lock_guard<std::mutex> lock(nb.mutex);
-                nb.part_count = count;
-                for (int i = 0; i < count; ++i) {
-                    nb.parts[i] = parts[i];
-                }
-            },
-            // on_voice: mix RFP + PP into one frame before writing to audio.
-            // Without mixing, both sides each produce 80 samples per 10 ms
-            // frame, filling the 8 kHz ring buffer at 2× the drain rate.
-            [this](int rx_id, const int16_t* pcm, size_t count) {
-                if (count != 80) { audio.write_samples(pcm, count); return; }
-
-                if (nb.mix_first_rx_id < 0) {
-                    // First contributor — store
-                    std::memcpy(nb.mix_frame, pcm, 80 * sizeof(int16_t));
-                    nb.mix_first_rx_id = rx_id;
-                } else if (rx_id != nb.mix_first_rx_id) {
-                    // Second contributor (other part) — mix and flush
-                    for (int i = 0; i < 80; ++i) {
-                        int32_t m = static_cast<int32_t>(nb.mix_frame[i])
-                                  + static_cast<int32_t>(pcm[i]);
-                        nb.mix_frame[i] = static_cast<int16_t>(
-                            std::clamp(m, (int32_t)-32768, (int32_t)32767));
+        {
+            std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+            nb.decoder = std::make_unique<PacketDecoder>(
+                // on_update: snapshot parts for GUI
+                [this](const PartInfo parts[], int count) {
+                    std::lock_guard<std::mutex> part_lock(nb.mutex);
+                    nb.part_count = count;
+                    for (int i = 0; i < count; ++i) {
+                        nb.parts[i] = parts[i];
                     }
-                    audio.write_samples(nb.mix_frame, 80);
-                    nb.mix_first_rx_id = -1;
-                } else {
-                    // Same part again (other side has no voice) — flush old, store new
-                    audio.write_samples(nb.mix_frame, 80);
-                    std::memcpy(nb.mix_frame, pcm, 80 * sizeof(int16_t));
+                },
+                // on_voice: mix RFP + PP into one frame before writing to audio.
+                // Without mixing, both sides each produce 80 samples per 10 ms
+                // frame, filling the 8 kHz ring buffer at 2× the drain rate.
+                [this](int rx_id, const int16_t* pcm, size_t count) {
+                    if (count != 80) { audio.write_samples(pcm, count); return; }
+
+                    if (nb.mix_first_rx_id < 0) {
+                        // First contributor — store
+                        std::memcpy(nb.mix_frame, pcm, 80 * sizeof(int16_t));
+                        nb.mix_first_rx_id = rx_id;
+                    } else if (rx_id != nb.mix_first_rx_id) {
+                        // Second contributor (other part) — mix and flush
+                        for (int i = 0; i < 80; ++i) {
+                            int32_t m = static_cast<int32_t>(nb.mix_frame[i])
+                                      + static_cast<int32_t>(pcm[i]);
+                            nb.mix_frame[i] = static_cast<int16_t>(
+                                std::clamp(m, (int32_t)-32768, (int32_t)32767));
+                        }
+                        audio.write_samples(nb.mix_frame, 80);
+                        nb.mix_first_rx_id = -1;
+                    } else {
+                        // Same part again (other side has no voice) — flush old, store new
+                        audio.write_samples(nb.mix_frame, 80);
+                        std::memcpy(nb.mix_frame, pcm, 80 * sizeof(int16_t));
+                    }
                 }
-            }
-        );
+            );
 
-        if (dsc_ck_len == 16)
-            nb.decoder->set_default_cipher_key_128(dsc_ck, 0x02, true);
-        else if (dsc_ck_len == 8)
-            nb.decoder->set_default_cipher_key(dsc_ck, true);
-
-        nb.receiver = std::make_unique<PacketReceiver>(
-            [this](const ReceivedPacket& pkt) {
-                ++nb.packets_seen;
-                nb.decoder->process_packet(pkt);
-            },
-            [this](int rx_id) {
-                nb.decoder->notify_lost(rx_id);
+            nb.decoder->set_bfield_format(bfield_fmt);
+            if (pcap_enabled && !pcap_path.empty()) {
+                if (nb.decoder->start_pcap_capture(pcap_path, static_cast<uint8_t>(channels[channel_index].number), pcap_initialized))
+                    pcap_initialized = true;
             }
-        );
+            if (audit_log_enabled && !audit_log_path.empty()) {
+                if (nb.decoder->start_audit_log(audit_log_path, audit_initialized))
+                    audit_initialized = true;
+            }
+            if (ks_capture_enabled && !ks_prefix.empty()) {
+                if (nb.decoder->start_ks_capture(ks_prefix, ks_initialized))
+                    ks_initialized = true;
+            }
+            if (dsc_ck_len == 16)
+                nb.decoder->set_default_cipher_key_128(dsc_ck, 0x02, true);
+            else if (dsc_ck_len == 8)
+                nb.decoder->set_default_cipher_key(dsc_ck, true);
+
+            nb.receiver = std::make_unique<PacketReceiver>(
+                [this](const ReceivedPacket& pkt) {
+                    ++nb.packets_seen;
+                    if (nb.decoder) nb.decoder->process_packet(pkt);
+                },
+                [this](int rx_id) {
+                    if (nb.decoder) nb.decoder->notify_lost(rx_id);
+                }
+            );
+            nb.receiver->set_d80_enabled(d80_enabled);
+        }
 
         uint64_t freq = channels[channel_index].freq_hz;
         if (!source->set_sample_rate(SAMPLE_RATE) ||
@@ -249,14 +363,16 @@ struct CaptureController {
             return false;
         }
 
+        nb.stopped.store(false, std::memory_order_release);
         if (!source->start([this](const std::complex<float>* samples, size_t n) {
-                if (nb.stopped.load(std::memory_order_relaxed)) return;
+                if (nb.stopped.load(std::memory_order_acquire)) return;
+                std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+                if (nb.stopped.load(std::memory_order_acquire) || !nb.receiver) return;
                 for (size_t i = 0; i < n; ++i) {
                     if (nb.stopped.load(std::memory_order_relaxed)) return;
                     auto s = dc_block_enabled
                         ? nb.dc_blocker.process(samples[i]) : samples[i];
                     float phase = nb.phase_diff.process(s);
-                    if (!nb.receiver) return;
                     nb.receiver->process_sample(phase);
                 }
             })) {
@@ -274,18 +390,24 @@ struct CaptureController {
     }
 
     void stop() {
+        // Signal callbacks to exit BEFORE stopping the USB stream
+        wb_stopped.store(true, std::memory_order_release);
+        nb.stopped.store(true, std::memory_order_release);
         if (source) source->stop();
-        scanner.reset();
+        {
+            std::lock_guard<std::mutex> lock(scanner_mutex);
+            scanner.reset();
+        }
         if (device_open && source) {
             source->close();
             device_open = false;
         }
         audio.stop();
-        // Mark the narrowband pipeline as stopped so no in-flight source
-        // callback touches the (about to be reset) receiver/decoder.
-        nb.stopped.store(true, std::memory_order_release);
-        nb.receiver.reset();
-        nb.decoder.reset();
+        {
+            std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+            nb.receiver.reset();
+            nb.decoder.reset();
+        }
         nb.channel_index = -1;
         mode = CaptureMode::IDLE;
     }
@@ -472,7 +594,13 @@ void draw_part_summary_card(const char* title,
         ImGui::Text("MFN: 0x%06X", part->multiframe_num);
     else
         ImGui::Text("MFN: ---");
-    ImGui::Text("Sec: %s", format_part_caps_gui(*part).c_str());
+    ImGui::Text("Sec: %s  (Lvl %d)", format_part_caps_gui(*part).c_str(), part->security_level);
+    if (part->late_encryption) {
+        ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.2f, 1.0f), "[LATE-ENC]");
+    }
+    if (part->iv_reuse_count > 0) {
+        ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "[IV-REUSE: %u]", part->iv_reuse_count);
+    }
     ImGui::Text("Voice: %s", part->voice_present ? "YES" : "no");
     ImGui::Spacing();
     ImGui::Text("Decoded: %llu", static_cast<unsigned long long>(part->voice_frames_ok));
@@ -913,10 +1041,18 @@ int main(int argc, char* argv[]) {
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 
+    int win_w = 1280;
+    int win_h = 760;
+    SDL_Rect usable{};
+    if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 0 && usable.h > 0) {
+        win_w = std::max(800, std::min(1280, usable.w - 40));
+        win_h = std::max(600, std::min(760, usable.h - 60));
+    }
+
     SDL_Window* window = SDL_CreateWindow(
         "DeDECTive GUI",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        1440, 900,
+        win_w, win_h,
         static_cast<SDL_WindowFlags>(SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI));
     if (!window) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -1234,6 +1370,40 @@ int main(int argc, char* argv[]) {
         if (!gui_state.dsc_key_status.empty()) {
             ImGui::TextWrapped("%s", gui_state.dsc_key_status.c_str());
         }
+
+        // DECT Options & Capture (D80, B-Field, PCAP, Audit Log, Keystream)
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Text("DECT Options & Capture");
+        ImGui::Separator();
+        if (ImGui::Checkbox("D80 Double-Slot (G.722)", &gui_state.d80_enabled)) {
+            controller.set_d80_enabled(gui_state.d80_enabled);
+        }
+        static const char* bfield_items[] = { "Unprotected", "Single-subfield", "Multi-subfield" };
+        if (ImGui::Combo("B-Field", &gui_state.bfield_fmt, bfield_items, 3)) {
+            controller.set_bfield_format(static_cast<uint8_t>(gui_state.bfield_fmt));
+        }
+
+        ImGui::InputTextWithHint("##pcap_path", "capture.pcap", gui_state.pcap_path, sizeof(gui_state.pcap_path));
+        if (ImGui::Button(gui_state.pcap_active ? "Stop PCAP" : "Start PCAP")) {
+            gui_state.pcap_active = controller.set_pcap_capture(!gui_state.pcap_active, gui_state.pcap_path);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", gui_state.pcap_active ? "REC" : "off");
+
+        ImGui::InputTextWithHint("##audit_path", "audit.txt", gui_state.audit_log_path, sizeof(gui_state.audit_log_path));
+        if (ImGui::Button(gui_state.audit_log_active ? "Stop Audit Log" : "Start Audit Log")) {
+            gui_state.audit_log_active = controller.set_audit_log(!gui_state.audit_log_active, gui_state.audit_log_path);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", gui_state.audit_log_active ? "REC" : "off");
+
+        ImGui::InputTextWithHint("##ks_prefix", "dsc_cap", gui_state.ks_prefix, sizeof(gui_state.ks_prefix));
+        if (ImGui::Button(gui_state.ks_capture_active ? "Stop KS Cap" : "Start KS Cap")) {
+            gui_state.ks_capture_active = controller.set_ks_capture(!gui_state.ks_capture_active, gui_state.ks_prefix);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", gui_state.ks_capture_active ? "REC" : "off");
 
         // Follow call — narrowband only
         if (is_narrowband) {
