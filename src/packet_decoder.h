@@ -6,6 +6,7 @@
 #include "dect_pcap.h"
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #ifdef DEDECTIVE_WITH_DSC
 #include "dsc_collector.h"
@@ -97,8 +98,10 @@ public:
     bool start_pcap_capture(const std::string& path, uint8_t channel = 0, bool append = false) noexcept;
     void stop_pcap_capture() noexcept;
     void set_pcap_channel(uint8_t channel) noexcept;
+    void set_shared_pcap(dect_pcap_t* pcap, std::mutex* mtx, uint8_t channel) noexcept;
     bool start_audit_log(const std::string& path, bool append = false) noexcept;
     void stop_audit_log() noexcept;
+    void set_shared_audit_log(FILE* fp, std::mutex* mtx) noexcept;
 
     // Helper for ETSI EN 300 175-5 Clause 7.7.10 <<CIPHER-INFO>> octet 3
     static void parse_cipher_info_octet3(uint8_t octet3,
@@ -193,8 +196,18 @@ private:
 #endif
     bool            pcap_active_          = false;
     dect_pcap_t     pcap_                 = {};
+    dect_pcap_t*    shared_pcap_          = nullptr;
+    std::mutex*     shared_pcap_mutex_    = nullptr;
     uint8_t         pcap_channel_         = 0;
     FILE*           audit_log_fp_         = nullptr;
+    FILE*           shared_audit_fp_      = nullptr;
+    std::mutex*     shared_audit_mutex_   = nullptr;
+
+    bool has_pcap_output() const noexcept { return pcap_active_ || shared_pcap_ != nullptr; }
+    void write_pcap_packet(bool is_pp, uint8_t slot, uint8_t fn,
+                           const uint8_t af[8], const uint8_t* bf,
+                           size_t blen, uint8_t xcrc) noexcept;
+    FILE* active_audit_fp() const noexcept { return shared_audit_fp_ ? shared_audit_fp_ : audit_log_fp_; }
 
     PartCallback  on_update_;
     VoiceCallback     on_voice_;

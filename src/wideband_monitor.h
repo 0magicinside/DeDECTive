@@ -24,6 +24,7 @@ public:
     static constexpr size_t WATERFALL_HISTORY = 160;
 
     WidebandMonitor();
+    ~WidebandMonitor() override;
 
     // Reconfigure for a different DECT band.  Must be called while
     // capture is stopped (before ingest()).
@@ -43,6 +44,14 @@ public:
     // DC offset correction
     void set_dc_block(bool enabled) override;
     bool dc_block_enabled() const override;
+
+    // Decoder / cipher / capture options across all 10 wideband channels
+    void set_cipher_key(const uint8_t* ck, int len) override;
+    void clear_cipher_key() override;
+    void set_d80_enabled(bool enabled) override;
+    void set_bfield_format(uint8_t fmt) override;
+    bool set_pcap_capture(bool enabled, const std::string& path, bool append = false) override;
+    bool set_audit_log(bool enabled, const std::string& path, bool append = false) override;
 
 private:
     struct ChannelDecoderSnapshot {
@@ -98,6 +107,13 @@ private:
     DCBlocker dc_blocker_;
     bool dc_block_enabled_ = true;
     std::vector<std::complex<float>> dc_buf_;  // reusable scratch for filtered samples
+
+    // Shared PCAP & Audit log across all 10 wideband channel decoders
+    dect_pcap_t shared_pcap_{};
+    bool shared_pcap_active_ = false;
+    std::mutex pcap_mutex_;
+    FILE* shared_audit_fp_ = nullptr;
+    std::mutex audit_mutex_;
 
     bool snapshot_latest_block(std::vector<std::complex<float>>& out, size_t& buffered_samples);
     void snapshot_channel_state(

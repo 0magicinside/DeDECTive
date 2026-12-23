@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace dedective {
 
@@ -107,6 +108,89 @@ void HoppingScanner::build_pipeline_locked() {
             if (selected == current_ch_)
                 audio_out_->write_samples(pcm, count);
         });
+
+    receiver_->set_d80_enabled(d80_enabled_);
+    decoder_->set_bfield_format(bfield_fmt_);
+    if (dsc_ck_len_ == 16)
+        decoder_->set_default_cipher_key_128(dsc_ck_, 0x02, true);
+    else if (dsc_ck_len_ == 8)
+        decoder_->set_default_cipher_key(dsc_ck_, true);
+    if (pcap_enabled_ && !pcap_path_.empty()) {
+        uint8_t ch_num = channels_ ? static_cast<uint8_t>((*channels_)[current_ch_].number) : static_cast<uint8_t>(current_ch_);
+        if (decoder_->start_pcap_capture(pcap_path_, ch_num, pcap_initialized_))
+            pcap_initialized_ = true;
+    }
+    if (audit_log_enabled_ && !audit_log_path_.empty()) {
+        if (decoder_->start_audit_log(audit_log_path_, audit_initialized_))
+            audit_initialized_ = true;
+    }
+}
+
+void HoppingScanner::set_cipher_key(const uint8_t* ck, int len) {
+    if (!ck || (len != 8 && len != 16)) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::memcpy(dsc_ck_, ck, static_cast<size_t>(len));
+    dsc_ck_len_ = len;
+    if (decoder_) {
+        if (len == 16) decoder_->set_default_cipher_key_128(dsc_ck_, 0x02, true);
+        else decoder_->set_default_cipher_key(dsc_ck_, true);
+    }
+}
+
+void HoppingScanner::clear_cipher_key() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::memset(dsc_ck_, 0, sizeof(dsc_ck_));
+    dsc_ck_len_ = 0;
+    if (decoder_) decoder_->clear_default_cipher_key();
+}
+
+void HoppingScanner::set_d80_enabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    d80_enabled_ = enabled;
+    if (receiver_) receiver_->set_d80_enabled(enabled);
+}
+
+void HoppingScanner::set_bfield_format(uint8_t fmt) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    bfield_fmt_ = (fmt <= 2u) ? fmt : 0u;
+    if (decoder_) decoder_->set_bfield_format(bfield_fmt_);
+}
+
+bool HoppingScanner::set_pcap_capture(bool enabled, const std::string& path, bool append) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pcap_enabled_ = enabled && !path.empty();
+    pcap_path_ = path;
+    if (!pcap_enabled_) {
+        pcap_initialized_ = false;
+        if (decoder_) decoder_->stop_pcap_capture();
+        return false;
+    }
+    if (append) pcap_initialized_ = true;
+    if (decoder_) {
+        uint8_t ch_num = channels_ ? static_cast<uint8_t>((*channels_)[current_ch_].number) : static_cast<uint8_t>(current_ch_);
+        bool ok = decoder_->start_pcap_capture(pcap_path_, ch_num, pcap_initialized_);
+        if (ok) pcap_initialized_ = true;
+        return ok;
+    }
+    return true;
+}
+
+bool HoppingScanner::set_audit_log(bool enabled, const std::string& path, bool append) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    audit_log_enabled_ = enabled && !path.empty();
+    audit_log_path_ = path;
+    if (!audit_log_enabled_) {
+        audit_initialized_ = false;
+        if (decoder_) decoder_->stop_audit_log();
+        return false;
+    }
+    if (append) audit_initialized_ = true;
+    if (decoder_) {
+        bool ok = decoder_->start_audit_log(audit_log_path_, audit_initialized_);
+        if (ok) audit_initialized_ = true;
+        return ok;
+    }
+    return true;
 }
 
 void HoppingScanner::handle_samples(const std::complex<float>* samples, size_t n) {

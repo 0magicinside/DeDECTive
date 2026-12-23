@@ -789,6 +789,11 @@ int main(int argc, char* argv[]) {
 
             WidebandMonitor monitor;
             monitor.set_band(band);
+            monitor.set_d80_enabled(d80_mode);
+            monitor.set_bfield_format(bfield_fmt);
+            if (dsc_ck_len > 0) monitor.set_cipher_key(dsc_ck, dsc_ck_len);
+            if (!pcap_path.empty()) monitor.set_pcap_capture(true, pcap_path, false);
+            if (!audit_log_path.empty()) monitor.set_audit_log(true, audit_log_path, false);
             if (voice_en && audio.start()) {
                 monitor.set_audio_output(&audio);
                 std::printf("Voice decode enabled\n");
@@ -817,6 +822,11 @@ int main(int argc, char* argv[]) {
 
             HoppingScanner hopper(*source);
             hopper.set_band(band);
+            hopper.set_d80_enabled(d80_mode);
+            hopper.set_bfield_format(bfield_fmt);
+            if (dsc_ck_len > 0) hopper.set_cipher_key(dsc_ck, dsc_ck_len);
+            if (!pcap_path.empty()) hopper.set_pcap_capture(true, pcap_path, false);
+            if (!audit_log_path.empty()) hopper.set_audit_log(true, audit_log_path, false);
             if (voice_en && audio.start()) {
                 hopper.set_audio_output(&audio);
                 std::printf("Voice decode enabled\n");

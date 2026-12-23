@@ -65,6 +65,14 @@ public:
     virtual void set_audio_output(AudioOutput*) {}
     virtual void set_audio_channel(int) {}
     virtual int  audio_channel() const { return -1; }
+
+    // Decoder / cipher / capture options (supported in wideband & hopping modes)
+    virtual void set_cipher_key(const uint8_t* /*ck*/, int /*len*/) {}
+    virtual void clear_cipher_key() {}
+    virtual void set_d80_enabled(bool /*enabled*/) {}
+    virtual void set_bfield_format(uint8_t /*fmt*/) {}
+    virtual bool set_pcap_capture(bool /*enabled*/, const std::string& /*path*/, bool /*append*/ = false) { return false; }
+    virtual bool set_audit_log(bool /*enabled*/, const std::string& /*path*/, bool /*append*/ = false) { return false; }
 };
 
 } // namespace dedective

@@ -118,6 +118,78 @@ WidebandMonitor::WidebandMonitor()
     configure_band();
 }
 
+WidebandMonitor::~WidebandMonitor() {
+    set_pcap_capture(false, "");
+    set_audit_log(false, "");
+}
+
+void WidebandMonitor::set_cipher_key(const uint8_t* ck, int len) {
+    if (!ck) return;
+    for (size_t i = 0; i < NUM_DECT_CHANNELS; ++i) {
+        if (!decoders_[i]) continue;
+        if (len == 16) decoders_[i]->set_default_cipher_key_128(ck, 0x02, true);
+        else if (len == 8) decoders_[i]->set_default_cipher_key(ck, true);
+    }
+}
+
+void WidebandMonitor::clear_cipher_key() {
+    for (size_t i = 0; i < NUM_DECT_CHANNELS; ++i) {
+        if (decoders_[i]) decoders_[i]->clear_default_cipher_key();
+    }
+}
+
+void WidebandMonitor::set_d80_enabled(bool enabled) {
+    for (size_t i = 0; i < NUM_DECT_CHANNELS; ++i) {
+        if (receivers_[i]) receivers_[i]->set_d80_enabled(enabled);
+    }
+}
+
+void WidebandMonitor::set_bfield_format(uint8_t fmt) {
+    for (size_t i = 0; i < NUM_DECT_CHANNELS; ++i) {
+        if (decoders_[i]) decoders_[i]->set_bfield_format(fmt);
+    }
+}
+
+bool WidebandMonitor::set_pcap_capture(bool enabled, const std::string& path, bool append) {
+    std::lock_guard<std::mutex> lock(pcap_mutex_);
+    if (shared_pcap_active_) {
+        for (size_t i = 0; i < NUM_DECT_CHANNELS; ++i) {
+            if (decoders_[i]) decoders_[i]->set_shared_pcap(nullptr, nullptr, 0);
+        }
+        dect_pcap_close(&shared_pcap_);
+        shared_pcap_active_ = false;
+    }
+    if (!enabled || path.empty()) return false;
+    bool ok = append
+        ? dect_pcap_open_append(&shared_pcap_, path.c_str())
+        : dect_pcap_open(&shared_pcap_, path.c_str());
+    if (!ok) return false;
+    shared_pcap_active_ = true;
+    for (size_t i = 0; i < NUM_DECT_CHANNELS; ++i) {
+        uint8_t ch_num = channels_ ? static_cast<uint8_t>((*channels_)[i].number) : static_cast<uint8_t>(i);
+        if (decoders_[i]) decoders_[i]->set_shared_pcap(&shared_pcap_, &pcap_mutex_, ch_num);
+    }
+    return true;
+}
+
+bool WidebandMonitor::set_audit_log(bool enabled, const std::string& path, bool append) {
+    std::lock_guard<std::mutex> lock(audit_mutex_);
+    if (shared_audit_fp_) {
+        for (size_t i = 0; i < NUM_DECT_CHANNELS; ++i) {
+            if (decoders_[i]) decoders_[i]->set_shared_audit_log(nullptr, nullptr);
+        }
+        std::fclose(shared_audit_fp_);
+        shared_audit_fp_ = nullptr;
+    }
+    if (!enabled || path.empty()) return false;
+    shared_audit_fp_ = std::fopen(path.c_str(), append ? "a" : "w");
+    if (!shared_audit_fp_) return false;
+    for (size_t i = 0; i < NUM_DECT_CHANNELS; ++i) {
+        if (decoders_[i]) decoders_[i]->set_shared_audit_log(shared_audit_fp_, &audit_mutex_);
+    }
+    return true;
+}
+
 void WidebandMonitor::configure_band() {
     const auto& ch = *channels_;
     for (size_t i = 0; i < NUM_DECT_CHANNELS; ++i) {
@@ -133,6 +205,9 @@ void WidebandMonitor::configure_band() {
 
         channel_views_[i].channel_number = ch[i].number;
         channel_views_[i].freq_hz = ch[i].freq_hz;
+        if (decoders_[i]) {
+            decoders_[i]->set_pcap_channel(static_cast<uint8_t>(ch[i].number));
+        }
     }
 }
 

@@ -120,69 +120,109 @@ struct CaptureController {
     bool        ks_initialized      = false;
 
     void set_dsc_key(const uint8_t ck[16], int len) {
-        std::lock_guard<std::mutex> lock(nb.decoder_mutex);
-        std::memcpy(dsc_ck, ck, 16);
-        dsc_ck_len = len;
-        if (nb.decoder) {
-            if (len == 16) nb.decoder->set_default_cipher_key_128(dsc_ck, 0x02, true);
-            else if (len == 8) nb.decoder->set_default_cipher_key(dsc_ck, true);
+        {
+            std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+            std::memcpy(dsc_ck, ck, 16);
+            dsc_ck_len = len;
+            if (nb.decoder) {
+                if (len == 16) nb.decoder->set_default_cipher_key_128(dsc_ck, 0x02, true);
+                else if (len == 8) nb.decoder->set_default_cipher_key(dsc_ck, true);
+            }
         }
+        std::lock_guard<std::mutex> slock(scanner_mutex);
+        if (scanner) scanner->set_cipher_key(dsc_ck, len);
     }
 
     void clear_dsc_key() {
-        std::lock_guard<std::mutex> lock(nb.decoder_mutex);
-        std::memset(dsc_ck, 0, sizeof(dsc_ck));
-        dsc_ck_len = 0;
-        if (nb.decoder) nb.decoder->clear_default_cipher_key();
+        {
+            std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+            std::memset(dsc_ck, 0, sizeof(dsc_ck));
+            dsc_ck_len = 0;
+            if (nb.decoder) nb.decoder->clear_default_cipher_key();
+        }
+        std::lock_guard<std::mutex> slock(scanner_mutex);
+        if (scanner) scanner->clear_cipher_key();
     }
 
     void set_d80_enabled(bool enabled) {
-        std::lock_guard<std::mutex> lock(nb.decoder_mutex);
-        d80_enabled = enabled;
-        if (nb.receiver) nb.receiver->set_d80_enabled(enabled);
+        {
+            std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+            d80_enabled = enabled;
+            if (nb.receiver) nb.receiver->set_d80_enabled(enabled);
+        }
+        std::lock_guard<std::mutex> slock(scanner_mutex);
+        if (scanner) scanner->set_d80_enabled(enabled);
     }
 
     void set_bfield_format(uint8_t fmt) {
-        std::lock_guard<std::mutex> lock(nb.decoder_mutex);
-        bfield_fmt = (fmt <= 2u) ? fmt : 0u;
-        if (nb.decoder) nb.decoder->set_bfield_format(bfield_fmt);
+        {
+            std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+            bfield_fmt = (fmt <= 2u) ? fmt : 0u;
+            if (nb.decoder) nb.decoder->set_bfield_format(bfield_fmt);
+        }
+        std::lock_guard<std::mutex> slock(scanner_mutex);
+        if (scanner) scanner->set_bfield_format(bfield_fmt);
     }
 
     bool set_pcap_capture(bool enabled, const std::string& path) {
-        std::lock_guard<std::mutex> lock(nb.decoder_mutex);
-        pcap_enabled = enabled && !path.empty();
-        pcap_path = path;
-        if (!pcap_enabled) {
-            pcap_initialized = false;
-            if (nb.decoder) nb.decoder->stop_pcap_capture();
-            return false;
+        bool result = false;
+        {
+            std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+            pcap_enabled = enabled && !path.empty();
+            pcap_path = path;
+            if (!pcap_enabled) {
+                pcap_initialized = false;
+                if (nb.decoder) nb.decoder->stop_pcap_capture();
+            } else if (nb.decoder) {
+                const auto& channels = dect_channels(active_band);
+                uint8_t ch = (nb.channel_index >= 0 && nb.channel_index < static_cast<int>(channels.size()))
+                             ? static_cast<uint8_t>(channels[nb.channel_index].number) : 0u;
+                result = nb.decoder->start_pcap_capture(pcap_path, ch, pcap_initialized);
+                if (result) pcap_initialized = true;
+            } else {
+                result = true;
+            }
         }
-        if (nb.decoder) {
-            const auto& channels = dect_channels(active_band);
-            uint8_t ch = (nb.channel_index >= 0 && nb.channel_index < static_cast<int>(channels.size()))
-                         ? static_cast<uint8_t>(channels[nb.channel_index].number) : 0u;
-            bool ok = nb.decoder->start_pcap_capture(pcap_path, ch, pcap_initialized);
-            if (ok) pcap_initialized = true;
-            return ok;
+        std::lock_guard<std::mutex> slock(scanner_mutex);
+        if (scanner) {
+            if (!pcap_enabled) {
+                scanner->set_pcap_capture(false, "");
+                return false;
+            }
+            bool sok = scanner->set_pcap_capture(true, pcap_path, pcap_initialized);
+            if (sok) pcap_initialized = true;
+            return sok;
         }
-        return true;
+        return pcap_enabled ? result : false;
     }
 
     bool set_audit_log(bool enabled, const std::string& path) {
-        std::lock_guard<std::mutex> lock(nb.decoder_mutex);
-        audit_log_enabled = enabled && !path.empty();
-        audit_log_path = path;
-        if (!audit_log_enabled) {
-            audit_initialized = false;
-            if (nb.decoder) nb.decoder->stop_audit_log();
-            return false;
+        bool result = false;
+        {
+            std::lock_guard<std::mutex> lock(nb.decoder_mutex);
+            audit_log_enabled = enabled && !path.empty();
+            audit_log_path = path;
+            if (!audit_log_enabled) {
+                audit_initialized = false;
+                if (nb.decoder) nb.decoder->stop_audit_log();
+            } else if (nb.decoder) {
+                result = nb.decoder->start_audit_log(audit_log_path, audit_initialized);
+                if (result) audit_initialized = true;
+            } else {
+                result = true;
+            }
         }
-        if (nb.decoder) {
-            bool ok = nb.decoder->start_audit_log(audit_log_path, audit_initialized);
-            if (ok) audit_initialized = true;
-            return ok;
+        std::lock_guard<std::mutex> slock(scanner_mutex);
+        if (scanner) {
+            if (!audit_log_enabled) {
+                scanner->set_audit_log(false, "");
+                return false;
+            }
+            bool sok = scanner->set_audit_log(true, audit_log_path, audit_initialized);
+            if (sok) audit_initialized = true;
+            return sok;
         }
-        return true;
+        return audit_log_enabled ? result : false;
     }
 
     bool set_ks_capture(bool enabled, const std::string& prefix) {
@@ -224,6 +264,17 @@ struct CaptureController {
             auto monitor = std::make_unique<WidebandMonitor>();
             monitor->set_band(active_band);
             monitor->set_dc_block(dc_block_enabled);
+            monitor->set_d80_enabled(d80_enabled);
+            monitor->set_bfield_format(bfield_fmt);
+            if (dsc_ck_len > 0) monitor->set_cipher_key(dsc_ck, dsc_ck_len);
+            if (pcap_enabled && !pcap_path.empty()) {
+                if (monitor->set_pcap_capture(true, pcap_path, pcap_initialized))
+                    pcap_initialized = true;
+            }
+            if (audit_log_enabled && !audit_log_path.empty()) {
+                if (monitor->set_audit_log(true, audit_log_path, audit_initialized))
+                    audit_initialized = true;
+            }
             const uint64_t center = monitor->center_freq();
 
             if (!source->set_sample_rate(WIDEBAND_SAMPLE_RATE) ||
@@ -251,6 +302,17 @@ struct CaptureController {
             auto hopper = std::make_unique<HoppingScanner>(*source);
             hopper->set_band(active_band);
             hopper->set_dc_block(dc_block_enabled);
+            hopper->set_d80_enabled(d80_enabled);
+            hopper->set_bfield_format(bfield_fmt);
+            if (dsc_ck_len > 0) hopper->set_cipher_key(dsc_ck, dsc_ck_len);
+            if (pcap_enabled && !pcap_path.empty()) {
+                if (hopper->set_pcap_capture(true, pcap_path, pcap_initialized))
+                    pcap_initialized = true;
+            }
+            if (audit_log_enabled && !audit_log_path.empty()) {
+                if (hopper->set_audit_log(true, audit_log_path, audit_initialized))
+                    audit_initialized = true;
+            }
 
             if (!apply_gains()) {
                 last_error = source->last_error();

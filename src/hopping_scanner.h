@@ -37,6 +37,13 @@ public:
     void set_audio_channel(int channel_index) override;
     int  audio_channel() const override;
 
+    void set_cipher_key(const uint8_t* ck, int len) override;
+    void clear_cipher_key() override;
+    void set_d80_enabled(bool enabled) override;
+    void set_bfield_format(uint8_t fmt) override;
+    bool set_pcap_capture(bool enabled, const std::string& path, bool append = false) override;
+    bool set_audit_log(bool enabled, const std::string& path, bool append = false) override;
+
     bool start();
     void stop();
     bool is_running() const { return running_; }
@@ -99,6 +106,17 @@ private:
 
     AudioOutput* audio_out_ = nullptr;
     int audio_channel_ = -1;   // -1 = auto
+
+    uint8_t     dsc_ck_[16]{};
+    int         dsc_ck_len_         = 0;
+    bool        d80_enabled_        = false;
+    uint8_t     bfield_fmt_         = 0;
+    std::string pcap_path_;
+    bool        pcap_enabled_       = false;
+    bool        pcap_initialized_   = false;
+    std::string audit_log_path_;
+    bool        audit_log_enabled_  = false;
+    bool        audit_initialized_  = false;
 };
 
 } // namespace dedective

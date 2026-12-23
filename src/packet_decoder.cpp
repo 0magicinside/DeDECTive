@@ -148,6 +148,34 @@ void PacketDecoder::stop_audit_log() noexcept {
     }
 }
 
+void PacketDecoder::set_shared_pcap(dect_pcap_t* pcap, std::mutex* mtx, uint8_t channel) noexcept {
+    stop_pcap_capture();
+    shared_pcap_       = pcap;
+    shared_pcap_mutex_ = mtx;
+    pcap_channel_      = channel;
+}
+
+void PacketDecoder::set_shared_audit_log(FILE* fp, std::mutex* mtx) noexcept {
+    stop_audit_log();
+    shared_audit_fp_    = fp;
+    shared_audit_mutex_ = mtx;
+}
+
+void PacketDecoder::write_pcap_packet(bool is_pp, uint8_t slot, uint8_t fn,
+                                      const uint8_t af[8], const uint8_t* bf,
+                                      size_t blen, uint8_t xcrc) noexcept {
+    if (shared_pcap_) {
+        if (shared_pcap_mutex_) {
+            std::lock_guard<std::mutex> lock(*shared_pcap_mutex_);
+            dect_pcap_write_packet(shared_pcap_, is_pp, pcap_channel_, slot, fn, af, bf, blen, xcrc);
+        } else {
+            dect_pcap_write_packet(shared_pcap_, is_pp, pcap_channel_, slot, fn, af, bf, blen, xcrc);
+        }
+    } else if (pcap_active_) {
+        dect_pcap_write_packet(&pcap_, is_pp, pcap_channel_, slot, fn, af, bf, blen, xcrc);
+    }
+}
+
 void PacketDecoder::set_cipher_key(int rx_id, const uint8_t ck[8], bool enable_decrypt) noexcept {
     if (rx_id < 0 || rx_id >= MAX_PARTS || !ck) return;
     PartState& ps = parts_[rx_id];
@@ -438,7 +466,12 @@ bool PacketDecoder::decode_afield(const uint8_t* bits, uint16_t bit_len, int rx_
             if (changed && next_active != ps.cipher_active) {
                 ps.cipher_active = next_active;
                 if (next_active) {
-                    dect_audit_on_cipher_enabled(&ps.audit, audit_log_fp_, rx_id);
+                    if (shared_audit_mutex_) {
+                        std::lock_guard<std::mutex> lock(*shared_audit_mutex_);
+                        dect_audit_on_cipher_enabled(&ps.audit, active_audit_fp(), rx_id);
+                    } else {
+                        dect_audit_on_cipher_enabled(&ps.audit, active_audit_fp(), rx_id);
+                    }
                 }
                 ps.log_dirty = true;
                 if (ps.pair_rx_id >= 0) {
@@ -533,7 +566,12 @@ void PacketDecoder::feed_cchannel_segment(int rx_id, const uint8_t seg[5]) noexc
         const uint8_t* nwk = &ps.c_buf[off + 3];
         uint8_t pd = (nwk[0] & 0x0Fu);
         if (pd == 0x03u) {
-            dect_audit_inspect_cc_nwk(&ps.audit, nwk, nwk_len, ps.cipher_active, audit_log_fp_, rx_id);
+            if (shared_audit_mutex_) {
+                std::lock_guard<std::mutex> lock(*shared_audit_mutex_);
+                dect_audit_inspect_cc_nwk(&ps.audit, nwk, nwk_len, ps.cipher_active, active_audit_fp(), rx_id);
+            } else {
+                dect_audit_inspect_cc_nwk(&ps.audit, nwk, nwk_len, ps.cipher_active, active_audit_fp(), rx_id);
+            }
             ps.log_dirty = true;
             ps.c_len = 0;
             return;
@@ -746,31 +784,30 @@ void PacketDecoder::decode_bfield(const uint8_t* bits, uint16_t bit_len, int rx_
 
     // Export signaling/idle packets to PCAP even when no voice channel is active
     if (!is_d80 && !ps.voice_present) {
-        if (pcap_active_ && ps.has_last_af) {
+        if (has_pcap_output() && ps.has_last_af) {
             uint8_t b_raw[40] = {};
             for (int i = 0; i < 320; ++i)
                 b_raw[i >> 3] = (b_raw[i >> 3] << 1) | (bits[64 + i] & 1);
             uint8_t x_raw = static_cast<uint8_t>(
                 ((bits[384] & 1) << 3) | ((bits[385] & 1) << 2) |
                 ((bits[386] & 1) << 1) |  (bits[387] & 1));
-            dect_pcap_write_packet(&pcap_, ps.type == PartType::PP, pcap_channel_, ps.slot, fn,
-                                   ps.last_af, b_raw, 40, x_raw);
+            write_pcap_packet(ps.type == PartType::PP, ps.slot, fn, ps.last_af, b_raw, 40, x_raw);
         }
         return;
     }
 
-    if (!is_d80 && !on_voice_ && !pcap_active_
+    if (!is_d80 && !on_voice_ && !has_pcap_output()
 #ifdef DEDECTIVE_WITH_DSC
         && !ks_capture_active_
 #endif
     ) return;
-    if (is_d80 && !on_d80_ && !on_voice_ && !pcap_active_) return;
+    if (is_d80 && !on_d80_ && !on_voice_ && !has_pcap_output()) return;
 
     // Must have Qt sync for correct frame_number — without it, descrambling
     // produces garbage that corrupts G.721 state irreversibly.
     if (!ps.qt_rcvd) {
         ++ps.voice_skipped;
-        if (pcap_active_ && ps.has_last_af) {
+        if (has_pcap_output() && ps.has_last_af) {
             size_t blen = is_d80 ? 100u : 40u;
             uint8_t b_raw[100] = {};
             for (size_t i = 0; i < blen * 8u; ++i)
@@ -779,8 +816,7 @@ void PacketDecoder::decode_bfield(const uint8_t* bits, uint16_t bit_len, int rx_
             uint8_t x_raw = static_cast<uint8_t>(
                 ((bits[xoff] & 1) << 3) | ((bits[xoff + 1] & 1) << 2) |
                 ((bits[xoff + 2] & 1) << 1) | (bits[xoff + 3] & 1));
-            dect_pcap_write_packet(&pcap_, ps.type == PartType::PP, pcap_channel_, ps.slot, fn,
-                                   ps.last_af, b_raw, blen, x_raw);
+            write_pcap_packet(ps.type == PartType::PP, ps.slot, fn, ps.last_af, b_raw, blen, x_raw);
         }
         return;
     }
@@ -810,9 +846,14 @@ void PacketDecoder::decode_bfield(const uint8_t* bits, uint16_t bit_len, int rx_
         if (auth->cipher_active && auth->mfn_synced) {
             uint64_t iv_aud = dsc_build_iv_basic(fn, auth->multiframe_number);
             uint8_t  dir_aud = (ps.type == PartType::PP) ? 1u : 0u;
-            if (dect_audit_check_iv(&ps.audit, iv_aud, dir_aud, audit_log_fp_, rx_id)) {
-                ps.log_dirty = true;
+            bool reused = false;
+            if (shared_audit_mutex_) {
+                std::lock_guard<std::mutex> lock(*shared_audit_mutex_);
+                reused = dect_audit_check_iv(&ps.audit, iv_aud, dir_aud, active_audit_fp(), rx_id);
+            } else {
+                reused = dect_audit_check_iv(&ps.audit, iv_aud, dir_aud, active_audit_fp(), rx_id);
             }
+            if (reused) ps.log_dirty = true;
         }
         if (auth->has_ck && auth->cipher_active && auth->mfn_synced) {
             uint8_t ks80[DSC_D80_KEYSTREAM_BYTES];
@@ -844,9 +885,8 @@ void PacketDecoder::decode_bfield(const uint8_t* bits, uint16_t bit_len, int rx_
             b_for_descramble = b_plain;
         }
 #endif
-        if (pcap_active_ && ps.has_last_af) {
-            dect_pcap_write_packet(&pcap_, ps.type == PartType::PP, pcap_channel_, ps.slot, fn,
-                                   ps.last_af, b_for_descramble, 100, x_received);
+        if (has_pcap_output() && ps.has_last_af) {
+            write_pcap_packet(ps.type == PartType::PP, ps.slot, fn, ps.last_af, b_for_descramble, 100, x_received);
         }
         uint8_t b_descrambled[100];
         descramble_d80(b_for_descramble, b_descrambled, fn);
@@ -910,9 +950,14 @@ void PacketDecoder::decode_bfield(const uint8_t* bits, uint16_t bit_len, int rx_
     if (auth->cipher_active && auth->mfn_synced) {
         uint64_t iv_aud = dsc_build_iv_basic(fn, auth->multiframe_number);
         uint8_t  dir_aud = (ps.type == PartType::PP) ? 1u : 0u;
-        if (dect_audit_check_iv(&ps.audit, iv_aud, dir_aud, audit_log_fp_, rx_id)) {
-            ps.log_dirty = true;
+        bool reused = false;
+        if (shared_audit_mutex_) {
+            std::lock_guard<std::mutex> lock(*shared_audit_mutex_);
+            reused = dect_audit_check_iv(&ps.audit, iv_aud, dir_aud, active_audit_fp(), rx_id);
+        } else {
+            reused = dect_audit_check_iv(&ps.audit, iv_aud, dir_aud, active_audit_fp(), rx_id);
         }
+        if (reused) ps.log_dirty = true;
     }
     if (auth->has_ck && auth->cipher_active && auth->mfn_synced) {
         uint8_t ks[DSC_KEYSTREAM_BYTES];
@@ -952,9 +997,8 @@ void PacketDecoder::decode_bfield(const uint8_t* bits, uint16_t bit_len, int rx_
     }
 #endif
 
-    if (pcap_active_ && ps.has_last_af) {
-        dect_pcap_write_packet(&pcap_, ps.type == PartType::PP, pcap_channel_, ps.slot, fn,
-                               ps.last_af, b_for_descramble, 40, x_received);
+    if (has_pcap_output() && ps.has_last_af) {
+        write_pcap_packet(ps.type == PartType::PP, ps.slot, fn, ps.last_af, b_for_descramble, 40, x_received);
     }
 
     if (on_voice_) {
