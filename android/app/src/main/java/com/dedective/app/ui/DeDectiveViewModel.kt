@@ -1,0 +1,912 @@
+package com.dedective.app.ui
+
+import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.dedective.app.core.AuditLogEntry
+import com.dedective.app.core.AuditLogWriter
+import com.dedective.app.core.AuditSeverity
+import com.dedective.app.core.BFieldFormat
+import com.dedective.app.core.CaptureMode
+import com.dedective.app.core.DectAudioTrack
+import com.dedective.app.core.DectBand
+import com.dedective.app.core.DectConstants
+import com.dedective.app.core.DectKeyParser
+import com.dedective.app.core.DectPacketReceiver
+import com.dedective.app.core.DectPcapReader
+import com.dedective.app.core.DectPcapWriter
+import com.dedective.app.core.DetectedUsbSdr
+import com.dedective.app.core.G721Decoder
+import com.dedective.app.core.HackRfUsbSource
+import com.dedective.app.core.IqSampleFormat
+import com.dedective.app.core.PartInfo
+import com.dedective.app.core.PartType
+import com.dedective.app.core.PcapAuditSummary
+import com.dedective.app.core.SourceType
+import com.dedective.app.core.UsbDeviceDiagnostic
+import com.dedective.app.core.UsbSdrDetector
+import com.dedective.app.core.WidebandChannelView
+import com.dedective.app.core.WidebandDsp
+import com.dedective.app.core.WidebandSnapshot
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+enum class AppTab {
+    SCANNER,
+    CHANNEL,
+    SETTINGS
+}
+
+data class DeDectiveUiState(
+    val disclaimerAccepted: Boolean = false,
+    val showDisclaimerDialog: Boolean = true,
+    val currentTab: AppTab = AppTab.SCANNER,
+    val mode: CaptureMode = CaptureMode.IDLE,
+    val activeBand: DectBand = DectBand.US,
+    val selectedSource: SourceType = SourceType.AUTO,
+    val connectedSdrs: List<DetectedUsbSdr> = emptyList(),
+    val usbDiagnostics: List<UsbDeviceDiagnostic> = emptyList(),
+    val lnaGain: Int = 32,
+    val vgaGain: Int = 20,
+    val ampEnabled: Boolean = false,
+    val dcBlockEnabled: Boolean = true,
+    val fftMinDb: Float = -13f,
+    val fftMaxDb: Float = 40f,
+    val waterfallMinDb: Float = 4f,
+    val waterfallMaxDb: Float = 35f,
+    val snapshot: WidebandSnapshot = WidebandSnapshot(),
+    val tunedChannelIndex: Int = 0,
+    val packetsSeen: Long = 0L,
+    val parts: List<PartInfo> = emptyList(),
+    val audioEnabled: Boolean = true,
+    val audioMuted: Boolean = false,
+    val audioVolume: Float = 0.8f,
+    val isAudioPlaying: Boolean = false,
+    val audioFramesPlayed: Long = 0L,
+    val followCall: Boolean = false,
+    val iqFormat: IqSampleFormat = IqSampleFormat.CS8,
+    val isProcessingFile: Boolean = false,
+    val dscKeyHex: String = "",
+    val dscKeyIsDck: Boolean = false,
+    val dscKeyStatus: String = "No cipher key configured",
+    val dscKeyBytesLen: Int = 0,
+    val d80Enabled: Boolean = false,
+    val bfieldFormat: BFieldFormat = BFieldFormat.UNPROTECTED,
+    val pcapFileName: String = "capture.pcap",
+    val pcapActive: Boolean = false,
+    val pcapPacketsWritten: Long = 0L,
+    val auditLogFileName: String = "audit.txt",
+    val auditLogActive: Boolean = false,
+    val auditEntries: List<AuditLogEntry> = emptyList(),
+    val pcapSummary: PcapAuditSummary? = null,
+    val loadedPcapName: String? = null,
+    val lastError: String? = null,
+    val statusMessage: String? = null,
+    val exportedShareFile: File? = null
+)
+
+class DeDectiveViewModel(application: Application) : AndroidViewModel(application) {
+    private val _uiState = MutableStateFlow(DeDectiveUiState())
+    val uiState: StateFlow<DeDectiveUiState> = _uiState.asStateFlow()
+
+    private val dsp = WidebandDsp()
+    private val hackRf = HackRfUsbSource(application)
+    private val audioTrack = DectAudioTrack()
+    private var playbackJob: Job? = null
+    private var audioJob: Job? = null
+    private var sdrJob: Job? = null
+    private var pcapWriter: DectPcapWriter? = null
+    private var auditWriter: AuditLogWriter? = null
+    private var activeKeyBytes: ByteArray? = null
+    @Volatile private var activeReceiver: DectPacketReceiver? = null
+    private var mixFrame: ShortArray? = null
+    private var mixFirstIsPp: Boolean? = null
+
+    init {
+        refreshUsbDevices()
+    }
+
+    fun acceptDisclaimer() {
+        _uiState.update { it.copy(disclaimerAccepted = true, showDisclaimerDialog = false) }
+    }
+
+    fun reopenDisclaimer() {
+        _uiState.update { it.copy(showDisclaimerDialog = true) }
+    }
+
+    fun selectTab(tab: AppTab) {
+        _uiState.update { it.copy(currentTab = tab) }
+    }
+
+    fun refreshUsbDevices() {
+        val found = UsbSdrDetector.scanConnectedSdrs(getApplication())
+        val diagnostics = UsbSdrDetector.inspectConnectedSdrs(getApplication())
+        _uiState.update { state ->
+            state.copy(
+                connectedSdrs = found,
+                usbDiagnostics = diagnostics,
+                statusMessage = if (found.isEmpty()) {
+                    "No USB OTG SDR detected. Load an IQ file or Wireshark DECT PCAP to analyze offline."
+                } else {
+                    "Detected ${found.size} USB SDR device(s): ${found.joinToString { it.productName }}"
+                }
+            )
+        }
+    }
+
+    fun requestUsbPermission(deviceName: String) {
+        val ok = UsbSdrDetector.requestPermission(getApplication(), deviceName)
+        if (!ok) {
+            _uiState.update { it.copy(lastError = "Unable to request USB permission for $deviceName") }
+        }
+    }
+
+    fun onUsbPermissionResult(deviceName: String?, granted: Boolean) {
+        refreshUsbDevices()
+        val msg = if (granted) {
+            "USB permission granted for ${deviceName ?: "device"}."
+        } else {
+            "USB permission denied for ${deviceName ?: "device"}."
+        }
+        appendAudit(if (granted) AuditSeverity.INFO else AuditSeverity.WARN, msg)
+        _uiState.update { it.copy(statusMessage = msg) }
+    }
+
+    fun setBand(band: DectBand) {
+        val current = _uiState.value
+        if (current.mode != CaptureMode.IDLE) return
+        dsp.reset()
+        _uiState.update {
+            it.copy(
+                activeBand = band,
+                tunedChannelIndex = 0,
+                snapshot = WidebandSnapshot(
+                    channels = band.channels().map { ch ->
+                        WidebandChannelView(channelNumber = ch.number, freqHz = ch.freqHz)
+                    },
+                    sourceLabel = it.snapshot.sourceLabel
+                )
+            )
+        }
+    }
+
+    fun setSourceType(source: SourceType) {
+        if (_uiState.value.mode != CaptureMode.IDLE) return
+        _uiState.update { it.copy(selectedSource = source) }
+    }
+
+    fun setLnaGain(value: Int) {
+        _uiState.update { it.copy(lnaGain = value.coerceIn(0, 40)) }
+    }
+
+    fun setVgaGain(value: Int) {
+        _uiState.update { it.copy(vgaGain = value.coerceIn(0, 62)) }
+    }
+
+    fun setAmpEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(ampEnabled = enabled) }
+    }
+
+    fun setDcBlockEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(dcBlockEnabled = enabled) }
+    }
+
+    fun setFftRange(minDb: Float, maxDb: Float) {
+        val safeMin = minDb.coerceIn(-140f, 35f)
+        val safeMax = maxDb.coerceIn(safeMin + 5f, 40f)
+        _uiState.update { it.copy(fftMinDb = safeMin, fftMaxDb = safeMax) }
+    }
+
+    fun setWaterfallRange(minDb: Float, maxDb: Float) {
+        val safeMin = minDb.coerceIn(-140f, 35f)
+        val safeMax = maxDb.coerceIn(safeMin + 5f, 40f)
+        _uiState.update { it.copy(waterfallMinDb = safeMin, waterfallMaxDb = safeMax) }
+    }
+
+    fun setIqFormat(format: IqSampleFormat) {
+        _uiState.update { it.copy(iqFormat = format) }
+    }
+
+    fun startWidebandScan() {
+        stopCapture()
+        val sdrs = UsbSdrDetector.scanConnectedSdrs(getApplication())
+        val diagnostics = UsbSdrDetector.inspectConnectedSdrs(getApplication())
+        _uiState.update { it.copy(connectedSdrs = sdrs, usbDiagnostics = diagnostics) }
+
+        val hackRfConnected = sdrs.any { it.sourceType == SourceType.HACKRF }
+        if (!hackRfConnected) {
+            _uiState.update {
+                it.copy(
+                    lastError = "No HackRF One detected via USB OTG. Connect a HackRF One (with USB permission granted in Settings), or use \"Load IQ File\" / \"Open PCAP\".",
+                    mode = CaptureMode.IDLE
+                )
+            }
+            return
+        }
+
+        val band = _uiState.value.activeBand
+        val centerFreq = band.centerFreqHz()
+        val state = _uiState.value
+
+        if (!hackRf.openFirstHackRf()) {
+            _uiState.update { it.copy(lastError = hackRf.lastError, mode = CaptureMode.IDLE) }
+            return
+        }
+        val configured = hackRf.setSampleRate(DectConstants.WIDEBAND_SAMPLE_RATE) &&
+            hackRf.setFrequency(centerFreq) &&
+            hackRf.setLnaGain(state.lnaGain) &&
+            hackRf.setVgaGain(state.vgaGain) &&
+            hackRf.setAmpEnable(state.ampEnabled)
+
+        if (!configured) {
+            val err = hackRf.lastError ?: "Failed to configure HackRF parameters."
+            hackRf.close()
+            _uiState.update { it.copy(lastError = err, mode = CaptureMode.IDLE) }
+            return
+        }
+
+        dsp.reset()
+        _uiState.update {
+            it.copy(
+                mode = CaptureMode.WIDEBAND,
+                lastError = null,
+                statusMessage = "HackRF One streaming ${band.shortName} @ ${"%.3f".format(centerFreq / 1e6)} MHz (FW: ${hackRf.firmwareVersion})"
+            )
+        }
+        appendAudit(AuditSeverity.INFO, "HackRF One wideband RX started: ${band.displayName} (FW ${hackRf.firmwareVersion})")
+
+        sdrJob = viewModelScope.launch {
+            var prevWaterfall: List<FloatArray> = emptyList()
+            var lastUiUpdateMs = 0L
+            hackRf.streamReceiveLoop(bufferSizeBytes = DectConstants.FFT_SIZE * 2) { buf, n ->
+                if (n < 256) return@streamReceiveLoop
+                val now = System.currentTimeMillis()
+                if (now - lastUiUpdateMs < 50L) return@streamReceiveLoop
+                lastUiUpdateMs = now
+                val slice = if (n == buf.size) buf else buf.copyOf(n)
+                val snap = dsp.processIqBlock(
+                    rawBytes = slice,
+                    format = IqSampleFormat.CS8,
+                    band = _uiState.value.activeBand,
+                    dcBlockEnabled = _uiState.value.dcBlockEnabled,
+                    previousWaterfall = prevWaterfall,
+                    sourceLabel = "HackRF One (Live)"
+                )
+                prevWaterfall = snap.waterfallRows
+                _uiState.update { it.copy(snapshot = snap) }
+            }
+            val err = hackRf.lastError
+            hackRf.close()
+            _uiState.update {
+                it.copy(
+                    mode = CaptureMode.IDLE,
+                    lastError = err,
+                    statusMessage = if (err == null) "HackRF wideband scan stopped" else err
+                )
+            }
+        }
+    }
+
+    fun stopCapture() {
+        playbackJob?.cancel()
+        playbackJob = null
+        sdrJob?.cancel()
+        sdrJob = null
+        hackRf.stop()
+        hackRf.close()
+        stopPcapAudio()
+        _uiState.update {
+            it.copy(
+                mode = CaptureMode.IDLE,
+                isProcessingFile = false,
+                statusMessage = "Capture stopped"
+            )
+        }
+    }
+
+    fun tuneChannel(channelIndex: Int) {
+        val band = _uiState.value.activeBand
+        val bandChannels = band.channels()
+        if (channelIndex !in bandChannels.indices) return
+        val ch = bandChannels[channelIndex]
+
+        sdrJob?.cancel()
+        sdrJob = null
+        hackRf.stop()
+        hackRf.close()
+
+        val hasHackRf = UsbSdrDetector.scanConnectedSdrs(getApplication()).any { it.sourceType == SourceType.HACKRF }
+        _uiState.update {
+            it.copy(
+                tunedChannelIndex = channelIndex,
+                mode = CaptureMode.NARROWBAND,
+                currentTab = AppTab.CHANNEL,
+                statusMessage = "Tuned Ch ${ch.number} (${ch.formattedMhz} MHz)"
+            )
+        }
+        appendAudit(AuditSeverity.INFO, "Tuned monitor to Ch ${ch.number} (${ch.formattedMhz} MHz)")
+
+        if (!hasHackRf) return
+
+        // Start real live HackRF One narrowband unencrypted DECT receive + G.721 AudioTrack
+        val state = _uiState.value
+        if (!hackRf.openFirstHackRf()) {
+            _uiState.update { it.copy(lastError = hackRf.lastError) }
+            return
+        }
+        val ok = hackRf.setSampleRate(DectConstants.SAMPLE_RATE) &&
+            hackRf.setFrequency(ch.freqHz) &&
+            hackRf.setLnaGain(state.lnaGain) &&
+            hackRf.setVgaGain(state.vgaGain) &&
+            hackRf.setAmpEnable(state.ampEnabled)
+        if (!ok) {
+            val err = hackRf.lastError ?: "Failed to tune HackRF to ${ch.formattedMhz} MHz"
+            hackRf.close()
+            _uiState.update { it.copy(lastError = err) }
+            return
+        }
+
+        audioTrack.applyGain(state.audioEnabled, state.audioMuted, state.audioVolume)
+        if (state.audioEnabled) audioTrack.start()
+        mixFrame = null
+        mixFirstIsPp = null
+
+        val liveParts = linkedMapOf<Int, PartInfo>()
+        var livePktCount = 0L
+        var liveAudioFrames = 0L
+
+        val receiver = DectPacketReceiver(
+            onPacket = { pkt ->
+                livePktCount++
+                liveParts[pkt.partSnapshot.rxId] = pkt.partSnapshot
+
+                // Optional live PCAP write (includes signaling/idle & decrypted B-field when key active)
+                runCatching {
+                    pcapWriter?.writePacket(
+                        isPp = pkt.isPp,
+                        channel = ch.number,
+                        slot = pkt.slot,
+                        frameNum = pkt.frameNum,
+                        afield = pkt.afield,
+                        bfield = pkt.bfieldForPcap,
+                        xcrc = pkt.xcrc
+                    )
+                }
+
+                // Mix RFP + PP into one 80-sample PCM frame and write to Android AudioTrack
+                val pcm = pkt.pcm80
+                if (pcm != null && _uiState.value.audioEnabled) {
+                    val first = mixFrame
+                    val firstPp = mixFirstIsPp
+                    if (first == null) {
+                        mixFrame = pcm
+                        mixFirstIsPp = pkt.isPp
+                    } else if (firstPp != pkt.isPp) {
+                        audioTrack.writePcm(G721Decoder.mixPcm(first, pcm))
+                        liveAudioFrames++
+                        mixFrame = null
+                        mixFirstIsPp = null
+                    } else {
+                        audioTrack.writePcm(first)
+                        liveAudioFrames++
+                        mixFrame = pcm
+                    }
+                }
+
+                if (livePktCount % 10L == 0L || livePktCount <= 5L) {
+                    _uiState.update {
+                        it.copy(
+                            packetsSeen = livePktCount,
+                            parts = liveParts.values.toList(),
+                            isAudioPlaying = audioTrack.isRunning(),
+                            audioFramesPlayed = liveAudioFrames,
+                            pcapPacketsWritten = pcapWriter?.packetCount ?: it.pcapPacketsWritten
+                        )
+                    }
+                }
+            },
+            onAuditEntry = { entry ->
+                appendAudit(entry.severity, entry.message)
+            }
+        ).apply {
+            d80Enabled = state.d80Enabled
+            bfieldFormat = state.bfieldFormat
+            setCipherKey(activeKeyBytes)
+        }
+        activeReceiver = receiver
+
+        _uiState.update {
+            it.copy(
+                lastError = null,
+                isAudioPlaying = audioTrack.isRunning(),
+                statusMessage = "HackRF live RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (state.d80Enabled) "D80/G.722" else "P32/G.721"})"
+            )
+        }
+
+        sdrJob = viewModelScope.launch {
+            hackRf.streamReceiveLoop(bufferSizeBytes = 65_536) { buf, n ->
+                receiver.processCs8Buffer(buf, n, _uiState.value.dcBlockEnabled)
+            }
+            activeReceiver = null
+            audioTrack.stop()
+            val err = hackRf.lastError
+            hackRf.close()
+            _uiState.update {
+                it.copy(
+                    isAudioPlaying = false,
+                    lastError = err ?: it.lastError
+                )
+            }
+        }
+    }
+
+    fun backToScan() {
+        activeReceiver = null
+        sdrJob?.cancel()
+        sdrJob = null
+        hackRf.stop()
+        hackRf.close()
+        stopPcapAudio()
+        _uiState.update {
+            it.copy(
+                mode = if (it.isProcessingFile) CaptureMode.WIDEBAND else CaptureMode.IDLE,
+                currentTab = AppTab.SCANNER
+            )
+        }
+    }
+
+    fun setAudioEnabled(enabled: Boolean) {
+        audioTrack.applyGain(enabled, _uiState.value.audioMuted, _uiState.value.audioVolume)
+        _uiState.update { it.copy(audioEnabled = enabled) }
+    }
+
+    fun setAudioMuted(muted: Boolean) {
+        audioTrack.applyGain(_uiState.value.audioEnabled, muted, _uiState.value.audioVolume)
+        _uiState.update { it.copy(audioMuted = muted) }
+    }
+
+    fun setAudioVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        audioTrack.applyGain(_uiState.value.audioEnabled, _uiState.value.audioMuted, clamped)
+        _uiState.update { it.copy(audioVolume = clamped) }
+    }
+
+    fun playPcapAudio() {
+        val summary = _uiState.value.pcapSummary ?: return
+        val unencVoice = summary.packets.filter { !it.isCipheredHint && it.bfield.size >= 40 }
+        if (unencVoice.isEmpty()) {
+            _uiState.update {
+                it.copy(lastError = "No unencrypted P32 voice B-fields (≥40 bytes) found in loaded PCAP.")
+            }
+            return
+        }
+
+        stopPcapAudio()
+        val state = _uiState.value
+        audioTrack.applyGain(state.audioEnabled, state.audioMuted, state.audioVolume)
+        audioTrack.start()
+        _uiState.update {
+            it.copy(
+                isAudioPlaying = true,
+                audioFramesPlayed = 0L,
+                lastError = null,
+                statusMessage = "Playing ${unencVoice.size} unencrypted G.721 frame(s) via AudioTrack…"
+            )
+        }
+
+        audioJob = viewModelScope.launch(Dispatchers.Default) {
+            val rfpDec = G721Decoder()
+            val ppDec = G721Decoder()
+            var pendingPcm: ShortArray? = null
+            var pendingIsPp: Boolean? = null
+            var framesPlayed = 0L
+            try {
+                for (pkt in unencVoice) {
+                    if (!isActive) break
+                    val bfield = pkt.bfield.copyOf(40)
+                    val dec = if (pkt.isPp) ppDec else rfpDec
+                    val pcm = dec.decodeBfield(bfield)
+                    if (pendingPcm == null) {
+                        pendingPcm = pcm
+                        pendingIsPp = pkt.isPp
+                    } else if (pendingIsPp != pkt.isPp) {
+                        audioTrack.writePcm(G721Decoder.mixPcm(pendingPcm, pcm))
+                        framesPlayed++
+                        pendingPcm = null
+                        pendingIsPp = null
+                    } else {
+                        audioTrack.writePcm(pendingPcm)
+                        framesPlayed++
+                        pendingPcm = pcm
+                    }
+                    if (framesPlayed % 5L == 0L) {
+                        _uiState.update { it.copy(audioFramesPlayed = framesPlayed) }
+                    }
+                }
+                pendingPcm?.let {
+                    audioTrack.writePcm(it)
+                    framesPlayed++
+                }
+            } finally {
+                audioTrack.stop()
+                _uiState.update {
+                    it.copy(
+                        isAudioPlaying = false,
+                        audioFramesPlayed = framesPlayed,
+                        statusMessage = "Finished G.721 playback ($framesPlayed audio frames)"
+                    )
+                }
+            }
+        }
+    }
+
+    fun stopPcapAudio() {
+        audioJob?.cancel()
+        audioJob = null
+        audioTrack.stop()
+        _uiState.update { it.copy(isAudioPlaying = false) }
+    }
+
+    fun setFollowCall(enabled: Boolean) {
+        _uiState.update { it.copy(followCall = enabled) }
+    }
+
+    fun setD80Enabled(enabled: Boolean) {
+        activeReceiver?.d80Enabled = enabled
+        _uiState.update { it.copy(d80Enabled = enabled) }
+    }
+
+    fun setBFieldFormat(format: BFieldFormat) {
+        activeReceiver?.bfieldFormat = format
+        _uiState.update { it.copy(bfieldFormat = format) }
+    }
+
+    fun updateDscKeyHex(value: String) {
+        _uiState.update { it.copy(dscKeyHex = value) }
+    }
+
+    fun updateDscKeyIsDck(value: Boolean) {
+        _uiState.update { it.copy(dscKeyIsDck = value) }
+    }
+
+    fun applyCipherKey() {
+        val state = _uiState.value
+        val parsed = DectKeyParser.parseHexKey(state.dscKeyHex, state.dscKeyIsDck)
+        if (parsed == null) {
+            _uiState.update {
+                it.copy(
+                    dscKeyStatus = "Invalid key: enter 16 hex (DSC) or 32 hex (DSC2)",
+                    dscKeyBytesLen = 0
+                )
+            }
+            return
+        }
+        activeKeyBytes = parsed
+        activeReceiver?.setCipherKey(parsed)
+        val msg = if (parsed.size == 16) {
+            "DSC2 128-bit key active (AES-128-CTR Annex M)"
+        } else {
+            "DSC 64-bit key active"
+        }
+        _uiState.update {
+            it.copy(
+                dscKeyStatus = msg,
+                dscKeyBytesLen = parsed.size
+            )
+        }
+        appendAudit(AuditSeverity.INFO, "$msg (DCK byte-swap=${state.dscKeyIsDck})")
+    }
+
+    fun clearCipherKey() {
+        activeKeyBytes = null
+        activeReceiver?.setCipherKey(null)
+        _uiState.update {
+            it.copy(
+                dscKeyHex = "",
+                dscKeyStatus = "Key cleared",
+                dscKeyBytesLen = 0
+            )
+        }
+        appendAudit(AuditSeverity.INFO, "Cipher key cleared")
+    }
+
+    fun updatePcapFileName(name: String) {
+        _uiState.update { it.copy(pcapFileName = sanitizeFileName(name, "capture.pcap")) }
+    }
+
+    fun togglePcapCapture() {
+        val state = _uiState.value
+        if (state.pcapActive) {
+            val count = pcapWriter?.packetCount ?: 0L
+            pcapWriter?.close()
+            pcapWriter = null
+            _uiState.update {
+                it.copy(
+                    pcapActive = false,
+                    statusMessage = "PCAP closed ($count packets)"
+                )
+            }
+            appendAudit(AuditSeverity.INFO, "PCAP recording stopped: ${state.pcapFileName} ($count packets)")
+        } else {
+            runCatching {
+                val file = File(exportsDir(), ensureExtension(state.pcapFileName, ".pcap"))
+                pcapWriter = DectPcapWriter(file, append = false)
+                _uiState.update {
+                    it.copy(
+                        pcapActive = true,
+                        pcapFileName = file.name,
+                        pcapPacketsWritten = 0L,
+                        lastError = null,
+                        exportedShareFile = file,
+                        statusMessage = "PCAP initialized: ${file.name} (DLT_EN10MB 0x2323)"
+                    )
+                }
+                appendAudit(AuditSeverity.INFO, "PCAP capture opened: ${file.name} (Wireshark DECT format)")
+            }.onFailure { err ->
+                _uiState.update { it.copy(lastError = "Failed to open PCAP: ${err.message}") }
+            }
+        }
+    }
+
+    fun updateAuditFileName(name: String) {
+        _uiState.update { it.copy(auditLogFileName = sanitizeFileName(name, "audit.txt")) }
+    }
+
+    fun toggleAuditLog() {
+        val state = _uiState.value
+        if (state.auditLogActive) {
+            auditWriter?.close()
+            auditWriter = null
+            _uiState.update {
+                it.copy(
+                    auditLogActive = false,
+                    statusMessage = "Audit log closed"
+                )
+            }
+            appendAudit(AuditSeverity.INFO, "Audit log stopped: ${state.auditLogFileName}")
+        } else {
+            runCatching {
+                val file = File(exportsDir(), ensureExtension(state.auditLogFileName, ".txt"))
+                auditWriter = AuditLogWriter(file, append = false).also {
+                    it.writeLine("# DeDECTive Passive Security Audit Log — Band: ${state.activeBand.displayName}")
+                }
+                _uiState.update {
+                    it.copy(
+                        auditLogActive = true,
+                        auditLogFileName = file.name,
+                        lastError = null,
+                        exportedShareFile = file,
+                        statusMessage = "Audit log started: ${file.name}"
+                    )
+                }
+                appendAudit(AuditSeverity.INFO, "Audit log recording started: ${file.name}")
+            }.onFailure { err ->
+                _uiState.update { it.copy(lastError = "Failed to open audit log: ${err.message}") }
+            }
+        }
+    }
+
+    fun loadIqFile(uri: Uri) {
+        playbackJob?.cancel()
+        val format = _uiState.value.iqFormat
+        val band = _uiState.value.activeBand
+        val bytesPerSample = if (format == IqSampleFormat.CF32) 8 else 2
+        val chunkBytes = DectConstants.FFT_SIZE * bytesPerSample
+        val displayName = resolveDisplayName(uri) ?: "capture.iq"
+
+        dsp.reset()
+        _uiState.update {
+            it.copy(
+                mode = CaptureMode.WIDEBAND,
+                currentTab = AppTab.SCANNER,
+                isProcessingFile = true,
+                lastError = null,
+                statusMessage = "Analyzing IQ file: $displayName"
+            )
+        }
+        appendAudit(AuditSeverity.INFO, "Loaded offline IQ capture: $displayName (${format.displayName})")
+
+        playbackJob = viewModelScope.launch {
+            var blocksProcessed = 0
+            try {
+                withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { stream ->
+                        val buffer = ByteArray(chunkBytes)
+                        var prevWaterfall: List<FloatArray> = emptyList()
+                        while (isActive) {
+                            var offset = 0
+                            while (offset < chunkBytes) {
+                                val read = stream.read(buffer, offset, chunkBytes - offset)
+                                if (read <= 0) break
+                                offset += read
+                            }
+                            if (offset < bytesPerSample * 64) break
+                            val slice = if (offset == chunkBytes) buffer else buffer.copyOf(offset)
+                            val snap = dsp.processIqBlock(
+                                rawBytes = slice,
+                                format = format,
+                                band = band,
+                                dcBlockEnabled = _uiState.value.dcBlockEnabled,
+                                previousWaterfall = prevWaterfall,
+                                sourceLabel = displayName
+                            )
+                            prevWaterfall = snap.waterfallRows
+                            blocksProcessed++
+                            _uiState.update {
+                                it.copy(
+                                    snapshot = snap,
+                                    statusMessage = "Analyzed $blocksProcessed FFT block(s) from $displayName"
+                                )
+                            }
+                            delay(65L)
+                        }
+                    } ?: error("Unable to open selected file stream")
+                }
+                _uiState.update {
+                    it.copy(
+                        isProcessingFile = false,
+                        mode = CaptureMode.IDLE,
+                        statusMessage = if (blocksProcessed > 0) {
+                            "Finished $displayName ($blocksProcessed FFT blocks)"
+                        } else {
+                            "File contained insufficient IQ samples for FFT"
+                        }
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isProcessingFile = false,
+                        mode = CaptureMode.IDLE,
+                        lastError = "IQ read error: ${e.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadPcapFile(uri: Uri) {
+        val displayName = resolveDisplayName(uri) ?: "capture.pcap"
+        val explicitDsc2Key = activeKeyBytes?.takeIf { it.size == 16 }
+        _uiState.update {
+            it.copy(
+                lastError = null,
+                statusMessage = "Parsing Wireshark DECT PCAP: $displayName"
+            )
+        }
+
+        viewModelScope.launch {
+            try {
+                val summary = withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { stream ->
+                        DectPcapReader.parse(stream, explicitDsc2Key)
+                    } ?: error("Unable to open selected PCAP file")
+                }
+
+                // Project PCAP packet statistics onto channel list and 10x24 slot grid
+                val band = _uiState.value.activeBand
+                val pktsByCh = summary.packets.groupBy { it.channel }
+                val updatedChannels = band.channels().map { ch ->
+                    val list = pktsByCh[ch.number].orEmpty()
+                    WidebandChannelView(
+                        channelNumber = ch.number,
+                        freqHz = ch.freqHz,
+                        active = list.isNotEmpty(),
+                        voiceDetected = list.any { it.hasVoiceHint },
+                        qtSynced = summary.parts.any { it.qtSynced },
+                        activeParts = list.map { "${it.directionLabel}:${it.rfpiHex}" }.distinct().size,
+                        packetsSeen = list.size.toLong(),
+                        voiceFramesOk = list.count { it.hasVoiceHint }.toLong()
+                    )
+                }
+
+                summary.auditEvents.forEach { ev ->
+                    runCatching { auditWriter?.writeLine("[${ev.severity.name}] ${ev.message}") }
+                }
+
+                _uiState.update { state ->
+                    val infoEntry = AuditLogEntry(
+                        timestampMs = System.currentTimeMillis(),
+                        severity = AuditSeverity.INFO,
+                        message = "Parsed PCAP $displayName: ${summary.dectPackets} DECT pkts (${summary.rcrcPassCount} RCRC OK / ${summary.rcrcFailCount} fail), ${summary.parts.size} parts"
+                    )
+                    state.copy(
+                        pcapSummary = summary,
+                        loadedPcapName = displayName,
+                        parts = summary.parts,
+                        packetsSeen = summary.dectPackets.toLong(),
+                        snapshot = state.snapshot.copy(
+                            ready = true,
+                            slotState = summary.slotState,
+                            channels = updatedChannels,
+                            sourceLabel = displayName
+                        ),
+                        auditEntries = (listOf(infoEntry) + summary.auditEvents.reversed() + state.auditEntries).take(150),
+                        currentTab = AppTab.CHANNEL,
+                        lastError = null,
+                        statusMessage = "Loaded $displayName: ${summary.dectPackets} DECT packet(s), ${summary.auditEvents.size} audit alert(s)"
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(lastError = "PCAP parse error: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun clearPcapInspector() {
+        _uiState.update {
+            it.copy(
+                pcapSummary = null,
+                loadedPcapName = null,
+                parts = emptyList(),
+                packetsSeen = 0L,
+                statusMessage = "PCAP inspector cleared"
+            )
+        }
+    }
+
+    fun getExportFile(fileName: String): File? {
+        val f = File(exportsDir(), fileName)
+        return if (f.exists() && f.length() > 0L) f else null
+    }
+
+    private fun exportsDir(): File = File(getApplication<Application>().filesDir, "exports").apply {
+        mkdirs()
+    }
+
+    private fun appendAudit(severity: AuditSeverity, message: String) {
+        val entry = AuditLogEntry(System.currentTimeMillis(), severity, message)
+        runCatching { auditWriter?.writeLine("[${severity.name}] $message") }
+        _uiState.update { state ->
+            state.copy(auditEntries = (listOf(entry) + state.auditEntries).take(120))
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? = runCatching {
+        getApplication<Application>().contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }.getOrNull()
+
+    private fun sanitizeFileName(raw: String, fallback: String): String {
+        val cleaned = raw.trim().substringAfterLast('/').substringAfterLast('\\')
+            .replace("..", "")
+            .filter { it.isLetterOrDigit() || it == '.' || it == '_' || it == '-' }
+        return cleaned.ifEmpty { fallback }
+    }
+
+    private fun ensureExtension(name: String, ext: String): String {
+        val safe = sanitizeFileName(name, "export$ext")
+        return if (safe.endsWith(ext, ignoreCase = true)) safe else "$safe$ext"
+    }
+
+    override fun onCleared() {
+        playbackJob?.cancel()
+        audioJob?.cancel()
+        sdrJob?.cancel()
+        hackRf.close()
+        audioTrack.stop()
+        pcapWriter?.close()
+        auditWriter?.close()
+        super.onCleared()
+    }
+}

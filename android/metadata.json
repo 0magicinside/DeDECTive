@@ -1,0 +1,6 @@
+{
+  "name": "DeDECTive",
+  "description": "DECT 6.0 & EU DECT RF spectrum scanner, packet monitor, passive security auditor, and Wireshark PCAP exporter for Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

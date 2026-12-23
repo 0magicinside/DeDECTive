@@ -1,0 +1,439 @@
+package com.dedective.app.core
+
+/**
+ * Pure-Kotlin narrowband DECT GFSK packet receiver & decoder for live HackRF streams
+ * (sampled at 4 * 1.152 Msps = 4.608 Msps), matching src/packet_receiver.cpp & src/packet_decoder.cpp.
+ *
+ * Features:
+ * - 4-phase interleaved sync detection for RFP (0xAAAAE98A) & PP (0x55551675)
+ * - Full P32 (388-bit, G.721) and D80 Double-Slot (868-bit, G.722 8-kHz) support
+ * - Full A-field parsing: Qt (DSC/DSAA2/DSC2 capabilities + 24-bit MFN), Ident, MT encryption control,
+ *   and Ct C-channel reassembly (with optional decryption)
+ * - Known-key DSC (64-bit) & DSC2 (128-bit Annex M) decryption with Unprotected/Single/Multi B-field formats
+ * - Passive Security Audit (Security Level 0..3, Cleartext CC, Late Encryption, IV-Reuse)
+ */
+data class DecodedLivePacket(
+    val isPp: Boolean,
+    val isD80: Boolean,
+    val slot: Int,
+    val frameNum: Int,
+    val afield: ByteArray,
+    val bfieldForPcap: ByteArray,
+    val xcrc: Int,
+    val rcrcValid: Boolean,
+    val partSnapshot: PartInfo,
+    val pcm80: ShortArray?
+)
+
+class DectPacketReceiver(
+    private val onPacket: (DecodedLivePacket) -> Unit,
+    private val onAuditEntry: ((AuditLogEntry) -> Unit)? = null
+) {
+    private val dcBlocker = DcBlocker(0.9999f)
+    private val phaseDiff = PhaseDiff()
+
+    // 4-phase interleaved shift registers (matching src/packet_receiver.cpp)
+    private val syncShifts = IntArray(4)
+    private var sampleIndex = 0
+    private var capturing = false
+    private var capturePhase = 0
+    private var captureIsPp = false
+    private var captureTargetBits = P32_BITS
+    private val captureBits = ByteArray(D80_BITS)
+    private var captureBitCount = 0
+
+    // Runtime configuration (updated safely from UI thread via @Volatile)
+    @Volatile var d80Enabled: Boolean = false
+    @Volatile var bfieldFormat: BFieldFormat = BFieldFormat.UNPROTECTED
+    @Volatile private var defaultKey: ByteArray? = null
+
+    private class LivePartState(val rxId: Int, val type: PartType) {
+        var partIdHex = "??????????"
+        var partIdValid = false
+        var voicePresent = false
+        var qtSynced = false
+        var slot = 0
+        var frameNumber = 0
+        var multiframeNum = 0
+        var mfnSynced = false
+        var cipherActive = false
+        var cipherAlgo = 0
+        var dscSupported = false
+        var dsaa2Supported = false
+        var dsc2Supported = false
+        var packetsOk = 0L
+        var packetsBadCrc = 0L
+        var voiceFramesOk = 0L
+        var voiceXcrcFail = 0L
+        var voiceSkipped = 0L
+        val g721 = G721Decoder()
+        val g722 = G722Decoder(64000, eightK = true)
+        val audit = DectAuditPartState()
+        val cBuf = ByteArray(64)
+        var cLen = 0
+
+        fun toPartInfo(): PartInfo = PartInfo(
+            rxId = rxId,
+            type = type,
+            partIdHex = partIdHex,
+            partIdValid = partIdValid,
+            voicePresent = voicePresent,
+            qtSynced = qtSynced,
+            slot = slot,
+            cipherActive = cipherActive,
+            cipherAlgo = cipherAlgo,
+            dscSupported = dscSupported,
+            dsaa2Supported = dsaa2Supported,
+            dsc2Supported = dsc2Supported,
+            multiframeNum = multiframeNum,
+            mfnSynced = mfnSynced,
+            packetsOk = packetsOk,
+            packetsBadCrc = packetsBadCrc,
+            voiceFramesOk = voiceFramesOk,
+            voiceXcrcFail = voiceXcrcFail,
+            voiceSkipped = voiceSkipped,
+            securityLevel = audit.securityLevel(),
+            ivReuseCount = audit.ivReuseCount,
+            lateEncryption = audit.lateEncryptionWarned
+        )
+    }
+
+    private val rfpState = LivePartState(0, PartType.RFP)
+    private val ppState = LivePartState(1, PartType.PP)
+
+    fun setCipherKey(key: ByteArray?) {
+        defaultKey = key?.copyOf()
+        if (key != null && (key.size == 8 || key.size == 16)) {
+            val algo = if (key.size == 16) 0x02 else 0x01
+            if (rfpState.cipherAlgo == 0) rfpState.cipherAlgo = algo
+            if (ppState.cipherAlgo == 0) ppState.cipherAlgo = algo
+        }
+    }
+
+    fun reset() {
+        dcBlocker.reset()
+        phaseDiff.reset()
+        syncShifts.fill(0)
+        sampleIndex = 0
+        capturing = false
+        captureBitCount = 0
+        resetPart(rfpState)
+        resetPart(ppState)
+    }
+
+    private fun resetPart(ps: LivePartState) {
+        ps.partIdHex = "??????????"
+        ps.partIdValid = false
+        ps.voicePresent = false
+        ps.qtSynced = false
+        ps.slot = 0
+        ps.frameNumber = 0
+        ps.multiframeNum = 0
+        ps.mfnSynced = false
+        ps.cipherActive = false
+        ps.cipherAlgo = 0
+        ps.dscSupported = false
+        ps.dsaa2Supported = false
+        ps.dsc2Supported = false
+        ps.packetsOk = 0L
+        ps.packetsBadCrc = 0L
+        ps.voiceFramesOk = 0L
+        ps.voiceXcrcFail = 0L
+        ps.voiceSkipped = 0L
+        ps.g721.reset()
+        ps.g722.reset()
+        ps.audit.reset()
+        ps.cBuf.fill(0)
+        ps.cLen = 0
+    }
+
+    /**
+     * Ingests raw interleaved signed 8-bit I/Q (.cs8) samples from HackRF at 4.608 Msps.
+     */
+    fun processCs8Buffer(buf: ByteArray, length: Int, dcBlockEnabled: Boolean) {
+        val samplePairs = length / 2
+        for (i in 0 until samplePairs) {
+            var re = buf[i * 2].toFloat() / 128f
+            var im = buf[i * 2 + 1].toFloat() / 128f
+            if (dcBlockEnabled) {
+                dcBlocker.process(re, im)
+                re = dcBlocker.lastRe
+                im = dcBlocker.lastIm
+            }
+            val pd = phaseDiff.process(re, im)
+            // Bit decision matching src/packet_receiver.cpp: positive phase -> 0, negative -> 1
+            val bit = if (pd >= 0f) 0 else 1
+            val phase = sampleIndex and 3
+
+            if (!capturing) {
+                val shift = (syncShifts[phase] shl 1) or bit
+                syncShifts[phase] = shift
+                if (shift == RFP_SYNC_WORD || shift == PP_SYNC_WORD) {
+                    capturing = true
+                    capturePhase = phase
+                    captureIsPp = (shift == PP_SYNC_WORD)
+                    captureTargetBits = if (d80Enabled) D80_BITS else P32_BITS
+                    captureBitCount = 0
+                }
+            } else if (phase == capturePhase) {
+                captureBits[captureBitCount++] = bit.toByte()
+                if (captureBitCount >= captureTargetBits) {
+                    capturing = false
+                    finalizePacket(captureIsPp, captureTargetBits)
+                }
+            }
+            sampleIndex++
+        }
+    }
+
+    private fun generateKeystream(key: ByteArray, algo: Int, isD80: Boolean, fn: Int, mfn: Int): ByteArray {
+        val useDsc2 = (algo == 0x02) || (algo == 0 && key.size == 16)
+        return if (useDsc2) {
+            val k128 = if (key.size == 16) key else Dsc2Decryptor.extendKey64(key)
+            if (isD80) Dsc2Decryptor.keystreamD80(k128, fn, mfn)
+            else Dsc2Decryptor.keystreamD32(k128, fn, mfn)
+        } else {
+            val iv = DscCipher.buildIvBasic(fn, mfn)
+            val len = if (isD80) DscCipher.D80_KEYSTREAM_BYTES else DscCipher.P32_KEYSTREAM_BYTES
+            DscCipher.keystream(key, iv, len)
+        }
+    }
+
+    private fun finalizePacket(isPp: Boolean, bitLen: Int) {
+        val ps = if (isPp) ppState else rfpState
+        val auth = if (isPp && rfpState.qtSynced) rfpState else ps
+        val isD80 = bitLen >= D80_BITS
+
+        val afield = ByteArray(8)
+        for (i in 0 until 64) {
+            afield[i ushr 3] = ((afield[i ushr 3].toInt() shl 1) or (captureBits[i].toInt() and 1)).toByte()
+        }
+
+        if (!DectCrc.verifyAfieldRcrc(afield)) {
+            ps.packetsBadCrc++
+            return
+        }
+        ps.packetsOk++
+
+        // Advance frame counter on RFP packets
+        if (!isPp && ps.qtSynced) {
+            val nextFn = ps.frameNumber + 1
+            if (ps.mfnSynced && nextFn >= 16) {
+                ps.multiframeNum = (ps.multiframeNum + 1) and 0xFFFFFF
+            }
+            ps.frameNumber = nextFn and 0x0F
+            ppState.frameNumber = ps.frameNumber
+            ppState.multiframeNum = ps.multiframeNum
+            ppState.mfnSynced = ps.mfnSynced
+        }
+
+        val header = afield[0].toInt() and 0xFF
+        val ta = (header ushr 5) and 0x07
+        val key = defaultKey
+
+        when (ta) {
+            0, 1 -> { // Ct C-channel segment
+                var cSeg = afield.copyOfRange(1, 6)
+                if (ps.cipherActive && key != null && auth.mfnSynced) {
+                    val ks = generateKeystream(key, auth.cipherAlgo, isD80, auth.frameNumber, auth.multiframeNum)
+                    cSeg = DscCipher.decryptAfieldCt(ks, isD80, isPp, cSeg)
+                    ps.audit.sawSigEnc = true
+                }
+                if (!ps.cipherActive || key != null) {
+                    feedCchannelSegment(ps, cSeg)
+                }
+            }
+            2 -> { // MT MAC control (Encryption control)
+                val mtHdr = (afield[1].toInt() ushr 4) and 0x0F
+                val mtCmd = afield[1].toInt() and 0x0F
+                if (mtHdr == 5) {
+                    val nextActive = when (mtCmd) {
+                        0x1, 0x9, 0x2, 0xA -> true
+                        0x5, 0x6, 0xB -> false
+                        else -> ps.cipherActive
+                    }
+                    if (nextActive != ps.cipherActive) {
+                        ps.cipherActive = nextActive
+                        rfpState.cipherActive = nextActive
+                        ppState.cipherActive = nextActive
+                        if (nextActive) {
+                            ps.audit.onCipherEnabled(ps.rxId, onAuditEntry)
+                        }
+                    }
+                }
+            }
+            3 -> { // Identification (RFPI / IPUI)
+                ps.partIdHex = afield.copyOfRange(1, 6).joinToString("") { "%02X".format(it) }
+                ps.partIdValid = true
+            }
+            4 -> { // Qt multiframe sync & system info (frame 8 of 16)
+                ps.frameNumber = 8
+                if (!ps.qtSynced) {
+                    ps.qtSynced = true
+                    ps.g721.reset()
+                    ps.g722.reset()
+                    ps.audit.reset()
+                }
+                if (!isPp) {
+                    ppState.qtSynced = true
+                    ppState.frameNumber = 8
+                }
+                val qh = (afield[1].toInt() ushr 4) and 0x0F
+                when (qh) {
+                    3 -> ps.dscSupported = (captureBits[37].toInt() and 1) != 0
+                    6 -> {
+                        val mfn = ((afield[3].toInt() and 0xFF) shl 16) or
+                            ((afield[4].toInt() and 0xFF) shl 8) or
+                            (afield[5].toInt() and 0xFF)
+                        ps.multiframeNum = mfn
+                        ps.mfnSynced = true
+                        if (!isPp) {
+                            ppState.multiframeNum = mfn
+                            ppState.mfnSynced = true
+                        }
+                    }
+                    11 -> {
+                        ps.dsaa2Supported = (captureBits[43].toInt() and 1) != 0
+                        ps.dsc2Supported = (captureBits[44].toInt() and 1) != 0
+                    }
+                }
+            }
+        }
+
+        ps.voicePresent = ((header ushr 1) and 0x07) == 0
+        ps.slot = if (isPp) 12 else 0
+
+        val bLen = if (isD80) 100 else 40
+        val bRaw = ByteArray(bLen)
+        for (i in 0 until bLen * 8) {
+            bRaw[i ushr 3] = ((bRaw[i ushr 3].toInt() shl 1) or (captureBits[64 + i].toInt() and 1)).toByte()
+        }
+        val xOff = if (isD80) 864 else 384
+        val xReceived = ((captureBits[xOff].toInt() and 1) shl 3) or
+            ((captureBits[xOff + 1].toInt() and 1) shl 2) or
+            ((captureBits[xOff + 2].toInt() and 1) shl 1) or
+            (captureBits[xOff + 3].toInt() and 1)
+
+        var bForPcap = bRaw
+        var pcm: ShortArray? = null
+        val fn = auth.frameNumber
+
+        if ((isD80 || ps.voicePresent) && ps.qtSynced) {
+            val xCalc = if (isD80) DectCrc.calcXcrcD80(bRaw) else DectCrc.calcXcrcP32(bRaw)
+            if (xCalc == xReceived) {
+                // Live IV-Reuse audit check on encrypted P32 & D80 frames
+                if (auth.cipherActive && auth.mfnSynced) {
+                    val ivAud = DscCipher.buildIvBasic(fn, auth.multiframeNum)
+                    ps.audit.checkIv(ivAud, if (isPp) 1 else 0, ps.rxId, onAuditEntry)
+                }
+
+                // Optional decryption with explicit user-supplied key
+                val activeKey = defaultKey
+                val bForDescramble = if (activeKey != null && auth.cipherActive && auth.mfnSynced) {
+                    val ks = generateKeystream(activeKey, auth.cipherAlgo, isD80, fn, auth.multiframeNum)
+                    DscCipher.decryptBfield(ks, isD80, isPp, bfieldFormat, bRaw)
+                } else {
+                    bRaw
+                }
+                bForPcap = bForDescramble
+
+                val bDescrambled = DectCrc.descrambleBfield(bForDescramble, fn)
+                ps.voiceFramesOk++
+
+                if (isD80 && ps.voicePresent) {
+                    val g722Bytes = ByteArray(80)
+                    if (bfieldFormat == BFieldFormat.MULTI_SUBFIELD) {
+                        for (sf in 0 until 10) {
+                            System.arraycopy(bDescrambled, sf * 10, g722Bytes, sf * 8, 8)
+                        }
+                    } else {
+                        System.arraycopy(bDescrambled, 0, g722Bytes, 0, 80)
+                    }
+                    pcm = ps.g722.decode(g722Bytes, 80)
+                } else if (!isD80 && ps.voicePresent) {
+                    pcm = ps.g721.decodeBfield(bDescrambled)
+                }
+            } else {
+                ps.voiceXcrcFail++
+            }
+        } else if (ps.voicePresent && !ps.qtSynced) {
+            ps.voiceSkipped++
+        }
+
+        onPacket(
+            DecodedLivePacket(
+                isPp = isPp,
+                isD80 = isD80,
+                slot = ps.slot,
+                frameNum = fn,
+                afield = afield,
+                bfieldForPcap = bForPcap,
+                xcrc = xReceived,
+                rcrcValid = true,
+                partSnapshot = ps.toPartInfo(),
+                pcm80 = pcm
+            )
+        )
+    }
+
+    private fun feedCchannelSegment(ps: LivePartState, seg: ByteArray) {
+        if (ps.cLen + 5 > ps.cBuf.size) {
+            System.arraycopy(ps.cBuf, 5, ps.cBuf, 0, ps.cBuf.size - 5)
+            ps.cLen = ps.cBuf.size - 5
+        }
+        System.arraycopy(seg, 0, ps.cBuf, ps.cLen, 5)
+        ps.cLen += 5
+
+        var off = 0
+        while (off + 7 <= ps.cLen) {
+            val lenOct = ps.cBuf[off + 2].toInt() and 0xFF
+            if ((lenOct and 0x01) == 0) { off++; continue }
+            val nwkLen = lenOct ushr 2
+            if (nwkLen < 4 || nwkLen > 58 || off + 3 + nwkLen > ps.cLen) { off++; continue }
+
+            val nwk = ps.cBuf.copyOfRange(off + 3, off + 3 + nwkLen)
+            val pd = nwk[0].toInt() and 0x0F
+            if (pd == 0x03) {
+                ps.audit.inspectCcNwk(nwk, ps.cipherActive, ps.rxId, onAuditEntry)
+                ps.cLen = 0
+                return
+            }
+            if (pd == 0x05) {
+                val msgType = nwk[1].toInt() and 0xFF
+                when (msgType) {
+                    0x4C, 0x4E -> { // {CIPHER-REQUEST} / {CIPHER-SUGGEST}
+                        if (nwk.size > 4 && (nwk[2].toInt() and 0xFF) == 0x19 && (nwk[3].toInt() and 0xFF) >= 2) {
+                            val info = DectKeyParser.parseCipherInfoOctet3(nwk[4].toInt() and 0xFF)
+                            rfpState.cipherAlgo = info.algoId
+                            ppState.cipherAlgo = info.algoId
+                            if (msgType == 0x4C) {
+                                val nextEnc = info.enabled && defaultKey != null
+                                rfpState.cipherActive = nextEnc
+                                ppState.cipherActive = nextEnc
+                            }
+                            ps.cLen = 0
+                            return
+                        }
+                    }
+                    0x41 -> { // {AUTHENTICATION-REPLY}
+                        rfpState.audit.sawPtAuth = true
+                        ppState.audit.sawPtAuth = true
+                        ps.cLen = 0
+                        return
+                    }
+                }
+            }
+            off++
+        }
+    }
+
+    companion object {
+        const val P32_BITS = 388
+        const val D80_BITS = 868
+        private const val RFP_SYNC_WORD = 0xAAAAE98A.toInt()
+        private const val PP_SYNC_WORD = 0x55551675
+
+        fun descrambleBfield(bfieldIn: ByteArray, frameNumber: Int): ByteArray =
+            DectCrc.descrambleBfield(bfieldIn, frameNumber)
+    }
+}
