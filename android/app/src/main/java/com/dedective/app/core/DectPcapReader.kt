@@ -226,12 +226,20 @@ object DectPcapReader {
                 }
             }
 
-            // Optional explicit-key DSC2 (AES-128-CTR) decryption preview (NO key recovery)
-            val decryptedPreview = if (explicitDsc2Key128 != null && explicitDsc2Key128.size == 16 && bfield.isNotEmpty() && mp.cipherActive) {
-                val iv16 = Dsc2Decryptor.buildCounterBlock(slot, frameNum, isPp, mp.mfn)
-                Dsc2Decryptor.decryptWithExplicitKey(explicitDsc2Key128, iv16, bfield)
-                    ?.take(12)
-                    ?.joinToString(" ") { "%02X".format(it) }
+            // Optional explicit-key DSC / DSC2 decryption preview (NO key recovery)
+            val decryptedPreview = if (explicitDsc2Key128 != null && (explicitDsc2Key128.size == 16 || explicitDsc2Key128.size == 8) && bfield.size >= 40 && mp.cipherActive) {
+                val isD80 = bfield.size >= 100
+                val ks = if (explicitDsc2Key128.size == 16) {
+                    if (isD80) Dsc2Decryptor.keystreamD80(explicitDsc2Key128, frameNum, mp.mfn)
+                    else Dsc2Decryptor.keystreamD32(explicitDsc2Key128, frameNum, mp.mfn)
+                } else {
+                    val iv = DscCipher.buildIvBasic(frameNum, mp.mfn)
+                    val len = if (isD80) DscCipher.D80_KEYSTREAM_BYTES else DscCipher.P32_KEYSTREAM_BYTES
+                    DscCipher.keystream(explicitDsc2Key128, iv, len)
+                }
+                DscCipher.decryptBfield(ks, isD80, isPp, BFieldFormat.UNPROTECTED, bfield)
+                    .take(12)
+                    .joinToString(" ") { "%02X".format(it) }
             } else {
                 null
             }
