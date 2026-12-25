@@ -29,8 +29,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Radio
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Radio
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -66,6 +68,7 @@ import com.dedective.app.ui.AppTab
 import com.dedective.app.ui.DeDectiveViewModel
 import com.dedective.app.ui.components.LegalDisclaimerDialog
 import com.dedective.app.ui.screens.ChannelScreen
+import com.dedective.app.ui.screens.RecoveryScreen
 import com.dedective.app.ui.screens.ScannerScreen
 import com.dedective.app.ui.screens.SettingsScreen
 import com.dedective.app.ui.theme.DeDectiveTheme
@@ -88,16 +91,18 @@ class MainActivity : ComponentActivity() {
 
 private data class NavItem(
     val tab: AppTab,
-    val labelRes: Int,
+    val labelRes: Int?,
+    val labelText: String?,
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector,
     val tag: String
 )
 
 private val navItems = listOf(
-    NavItem(AppTab.SCANNER, R.string.tab_scanner, Icons.Filled.GraphicEq, Icons.Outlined.GraphicEq, "nav_scanner"),
-    NavItem(AppTab.CHANNEL, R.string.tab_channel, Icons.Filled.Radio, Icons.Outlined.Radio, "nav_channel"),
-    NavItem(AppTab.SETTINGS, R.string.tab_settings, Icons.Filled.Settings, Icons.Outlined.Settings, "nav_settings")
+    NavItem(AppTab.SCANNER, R.string.tab_scanner, null, Icons.Filled.GraphicEq, Icons.Outlined.GraphicEq, "nav_scanner"),
+    NavItem(AppTab.CHANNEL, R.string.tab_channel, null, Icons.Filled.Radio, Icons.Outlined.Radio, "nav_channel"),
+    NavItem(AppTab.RECOVERY, null, "Recovery", Icons.Filled.Key, Icons.Outlined.Key, "nav_recovery"),
+    NavItem(AppTab.SETTINGS, R.string.tab_settings, null, Icons.Filled.Settings, Icons.Outlined.Settings, "nav_settings")
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -122,6 +127,14 @@ private fun DeDectiveApp(
     ) { uri ->
         if (uri != null) {
             viewModel.loadPcapFile(uri)
+        }
+    }
+
+    val ksPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.runDscSolveFromKsUri(uri)
         }
     }
 
@@ -232,12 +245,13 @@ private fun DeDectiveApp(
                                 selected = selected,
                                 onClick = { viewModel.selectTab(item.tab) },
                                 icon = {
+                                    val lbl = item.labelText ?: stringResource(item.labelRes!!)
                                     Icon(
                                         imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                                        contentDescription = stringResource(item.labelRes)
+                                        contentDescription = lbl
                                     )
                                 },
-                                label = { Text(stringResource(item.labelRes)) },
+                                label = { Text(item.labelText ?: stringResource(item.labelRes!!)) },
                                 colors = NavigationBarItemDefaults.colors(
                                     selectedIconColor = RfColors.Cyan,
                                     selectedTextColor = RfColors.Cyan,
@@ -265,12 +279,13 @@ private fun DeDectiveApp(
                                 selected = selected,
                                 onClick = { viewModel.selectTab(item.tab) },
                                 icon = {
+                                    val lbl = item.labelText ?: stringResource(item.labelRes!!)
                                     Icon(
                                         imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                                        contentDescription = stringResource(item.labelRes)
+                                        contentDescription = lbl
                                     )
                                 },
-                                label = { Text(stringResource(item.labelRes)) },
+                                label = { Text(item.labelText ?: stringResource(item.labelRes!!)) },
                                 colors = NavigationRailItemDefaults.colors(
                                     selectedIconColor = RfColors.Cyan,
                                     selectedTextColor = RfColors.Cyan,
@@ -312,6 +327,28 @@ private fun DeDectiveApp(
                         onPlayPcapAudio = viewModel::playPcapAudio,
                         onStopPcapAudio = viewModel::stopPcapAudio,
                         onFollowCallChange = viewModel::setFollowCall,
+                        modifier = contentModifier
+                    )
+
+                    AppTab.RECOVERY -> RecoveryScreen(
+                        state = state,
+                        onSolveFromLive = viewModel::runDscSolveFromLive,
+                        onClearLiveKs = viewModel::clearLiveKsBuffer,
+                        onLoadKsFile = { ksPickerLauncher.launch(arrayOf("*/*")) },
+                        onSolveFromCapturePcap = viewModel::runDscSolveFromCapturePcap,
+                        onUpdateRsPair = viewModel::updateRecoveryRsPair,
+                        onUpdateRsAuth = viewModel::updateRecoveryRsAuth,
+                        onUpdateRandF = viewModel::updateRecoveryRandF,
+                        onUpdateRes1 = viewModel::updateRecoveryRes1,
+                        onUpdatePinOrAc = viewModel::updateRecoveryPinOrAc,
+                        onUpdatePinStart = viewModel::updateRecoveryPinStart,
+                        onUpdatePinEnd = viewModel::updateRecoveryPinEnd,
+                        onRunPinSweep = viewModel::runPinSweep,
+                        onRunPrngSweep = viewModel::runPrngSweep,
+                        onRunComboSweep = viewModel::runComboSweep,
+                        onRunBenchmark = viewModel::runCryptoBenchmark,
+                        onApplyRecoveredKey = viewModel::applyRecoveredKey,
+                        onCancelRecovery = viewModel::cancelRecoveryTask,
                         modifier = contentModifier
                     )
 

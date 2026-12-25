@@ -12,6 +12,13 @@ package com.dedective.app.core
  * - Known-key DSC (64-bit) & DSC2 (128-bit Annex M) decryption with Unprotected/Single/Multi B-field formats
  * - Passive Security Audit (Security Level 0..3, Cleartext CC, Late Encryption, IV-Reuse)
  */
+data class DsaaAuthEvent(
+    val rsPairHex: String? = null,
+    val rsAuthHex: String? = null,
+    val randFHex: String? = null,
+    val res1Hex: String? = null
+)
+
 data class DecodedLivePacket(
     val isPp: Boolean,
     val isD80: Boolean,
@@ -27,7 +34,9 @@ data class DecodedLivePacket(
 
 class DectPacketReceiver(
     private val onPacket: (DecodedLivePacket) -> Unit,
-    private val onAuditEntry: ((AuditLogEntry) -> Unit)? = null
+    private val onAuditEntry: ((AuditLogEntry) -> Unit)? = null,
+    private val onAuthEvent: ((DsaaAuthEvent) -> Unit)? = null,
+    private val onCipheredBfield: ((iv: Long, isPp: Boolean, bfield: ByteArray) -> Unit)? = null
 ) {
     private val dcBlocker = DcBlocker(0.9999f)
     private val phaseDiff = PhaseDiff()
@@ -327,8 +336,14 @@ class DectPacketReceiver(
                     ps.audit.checkIv(ivAud, if (isPp) 1 else 0, ps.rxId, onAuditEntry)
                 }
 
-                // Optional decryption with explicit user-supplied key
+                // Forward encrypted P32 B-field to live keystream collector when no key is loaded
                 val activeKey = defaultKey
+                if (!isD80 && activeKey == null && auth.cipherActive && auth.mfnSynced) {
+                    val ivKs = DscCipher.buildIvBasic(fn, auth.multiframeNum)
+                    onCipheredBfield?.invoke(ivKs, isPp, bRaw)
+                }
+
+                // Optional decryption with explicit user-supplied key
                 val bForDescramble = if (activeKey != null && auth.cipherActive && auth.mfnSynced) {
                     val ks = generateKeystream(activeKey, auth.cipherAlgo, isD80, fn, auth.multiframeNum)
                     DscCipher.decryptBfield(ks, isD80, isPp, bfieldFormat, bRaw)
@@ -415,9 +430,64 @@ class DectPacketReceiver(
                             return
                         }
                     }
-                    0x41 -> { // {AUTHENTICATION-REPLY}
+                    0x44 -> { // {KEY-ALLOCATE}: extract <<RS>> (0x0E) -> RS_pairing
+                        var pos = 2
+                        while (pos + 2 < nwkLen) {
+                            val ei = nwk[pos].toInt() and 0xFF
+                            if ((ei and 0x80) != 0) { pos++; continue }
+                            val ieLen = nwk[pos + 1].toInt() and 0xFF
+                            if (pos + 2 + ieLen > nwkLen) break
+                            if (ei == 0x0E && ieLen >= 8) {
+                                val rsPair = nwk.copyOfRange(pos + 2, pos + 10)
+                                    .joinToString("") { "%02X".format(it) }
+                                onAuthEvent?.invoke(DsaaAuthEvent(rsPairHex = rsPair))
+                                ps.cLen = 0
+                                return
+                            }
+                            pos += 2 + ieLen
+                        }
+                    }
+                    0x40 -> { // {AUTHENTICATION-REQUEST}: extract <<RAND>> (0x0C) & <<RS>> (0x0E)
+                        var rsAuth: String? = null
+                        var randF: String? = null
+                        var pos = 2
+                        while (pos + 2 < nwkLen) {
+                            val ei = nwk[pos].toInt() and 0xFF
+                            if ((ei and 0x80) != 0) { pos++; continue }
+                            val ieLen = nwk[pos + 1].toInt() and 0xFF
+                            if (pos + 2 + ieLen > nwkLen) break
+                            if (ei == 0x0E && ieLen == 8) {
+                                rsAuth = nwk.copyOfRange(pos + 2, pos + 10)
+                                    .joinToString("") { "%02X".format(it) }
+                            } else if (ei == 0x0C && ieLen == 8) {
+                                randF = nwk.copyOfRange(pos + 2, pos + 10)
+                                    .joinToString("") { "%02X".format(it) }
+                            }
+                            pos += 2 + ieLen
+                        }
+                        if (rsAuth != null || randF != null) {
+                            onAuthEvent?.invoke(DsaaAuthEvent(rsAuthHex = rsAuth, randFHex = randF))
+                            ps.cLen = 0
+                            return
+                        }
+                    }
+                    0x41 -> { // {AUTHENTICATION-REPLY}: extract <<RES>> (0x0D) -> RES1
                         rfpState.audit.sawPtAuth = true
                         ppState.audit.sawPtAuth = true
+                        var pos = 2
+                        while (pos + 2 < nwkLen) {
+                            val ei = nwk[pos].toInt() and 0xFF
+                            if ((ei and 0x80) != 0) { pos++; continue }
+                            val ieLen = nwk[pos + 1].toInt() and 0xFF
+                            if (pos + 2 + ieLen > nwkLen) break
+                            if (ei == 0x0D && ieLen >= 4) {
+                                val res1 = nwk.copyOfRange(pos + 2, pos + 6)
+                                    .joinToString("") { "%02X".format(it) }
+                                onAuthEvent?.invoke(DsaaAuthEvent(res1Hex = res1))
+                                break
+                            }
+                            pos += 2 + ieLen
+                        }
                         ps.cLen = 0
                         return
                     }
