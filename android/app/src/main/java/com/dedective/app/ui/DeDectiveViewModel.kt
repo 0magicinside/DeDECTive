@@ -240,15 +240,26 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun setLnaGain(value: Int) {
-        _uiState.update { it.copy(lnaGain = value.coerceIn(0, 40)) }
+        val clamped = value.coerceIn(0, 40)
+        _uiState.update { it.copy(lnaGain = clamped) }
+        if (_uiState.value.mode != CaptureMode.IDLE) {
+            viewModelScope.launch(Dispatchers.IO) { hackRf.setLnaGain(clamped) }
+        }
     }
 
     fun setVgaGain(value: Int) {
-        _uiState.update { it.copy(vgaGain = value.coerceIn(0, 62)) }
+        val clamped = value.coerceIn(0, 62)
+        _uiState.update { it.copy(vgaGain = clamped) }
+        if (_uiState.value.mode != CaptureMode.IDLE) {
+            viewModelScope.launch(Dispatchers.IO) { hackRf.setVgaGain(clamped) }
+        }
     }
 
     fun setAmpEnabled(enabled: Boolean) {
         _uiState.update { it.copy(ampEnabled = enabled) }
+        if (_uiState.value.mode != CaptureMode.IDLE) {
+            viewModelScope.launch(Dispatchers.IO) { hackRf.setAmpEnable(enabled) }
+        }
     }
 
     fun setDcBlockEnabled(enabled: Boolean) {
