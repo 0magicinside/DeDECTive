@@ -128,6 +128,43 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     @Volatile private var activeReceiver: DectPacketReceiver? = null
     private var mixFrame: ShortArray? = null
     private var mixFirstIsPp: Boolean? = null
+    private var followLastTimedOutChannel: Int = -1
+    private var followLastTimedOutAtMs: Long = 0L
+
+    companion object {
+        private const val FOLLOW_TIMEOUT_MS = 3_000L
+        private const val FOLLOW_COOLDOWN_MS = 2_000L
+
+        internal fun pickFollowChannel(
+            snapshot: WidebandSnapshot,
+            nowMs: Long,
+            lastTimedOutChannel: Int,
+            lastTimedOutAtMs: Long
+        ): Int? {
+            if (!snapshot.ready || snapshot.channels.isEmpty()) return null
+            val inCooldown = lastTimedOutChannel >= 0 && (nowMs - lastTimedOutAtMs) < FOLLOW_COOLDOWN_MS
+
+            val voiceIdx = snapshot.channels.indexOfFirst { ch ->
+                ch.voiceDetected && !(inCooldown && snapshot.channels.indexOf(ch) == lastTimedOutChannel)
+            }
+            if (voiceIdx >= 0) return voiceIdx
+
+            val anyVoiceIdx = snapshot.channels.indexOfFirst { it.voiceDetected }
+            if (anyVoiceIdx >= 0) return anyVoiceIdx
+
+            var bestIdx = -1
+            var bestRelDb = Float.NEGATIVE_INFINITY
+            snapshot.channels.forEachIndexed { idx, ch ->
+                if (!ch.active) return@forEachIndexed
+                if (inCooldown && idx == lastTimedOutChannel) return@forEachIndexed
+                if (ch.relativePowerDb > bestRelDb) {
+                    bestRelDb = ch.relativePowerDb
+                    bestIdx = idx
+                }
+            }
+            return if (bestIdx >= 0) bestIdx else null
+        }
+    }
 
     init {
         refreshUsbDevices()
@@ -203,15 +240,26 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun setLnaGain(value: Int) {
-        _uiState.update { it.copy(lnaGain = value.coerceIn(0, 40)) }
+        val clamped = value.coerceIn(0, 40)
+        _uiState.update { it.copy(lnaGain = clamped) }
+        if (_uiState.value.mode != CaptureMode.IDLE) {
+            viewModelScope.launch(Dispatchers.IO) { hackRf.setLnaGain(clamped) }
+        }
     }
 
     fun setVgaGain(value: Int) {
-        _uiState.update { it.copy(vgaGain = value.coerceIn(0, 62)) }
+        val clamped = value.coerceIn(0, 62)
+        _uiState.update { it.copy(vgaGain = clamped) }
+        if (_uiState.value.mode != CaptureMode.IDLE) {
+            viewModelScope.launch(Dispatchers.IO) { hackRf.setVgaGain(clamped) }
+        }
     }
 
     fun setAmpEnabled(enabled: Boolean) {
         _uiState.update { it.copy(ampEnabled = enabled) }
+        if (_uiState.value.mode != CaptureMode.IDLE) {
+            viewModelScope.launch(Dispatchers.IO) { hackRf.setAmpEnable(enabled) }
+        }
     }
 
     fun setDcBlockEnabled(enabled: Boolean) {
@@ -285,6 +333,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         sdrJob = viewModelScope.launch {
             var prevWaterfall: List<FloatArray> = emptyList()
             var lastUiUpdateMs = 0L
+            var autoTuneTarget: Int? = null
             hackRf.streamReceiveLoop(bufferSizeBytes = DectConstants.FFT_SIZE * 2) { buf, n ->
                 if (n < 256) return@streamReceiveLoop
                 val now = System.currentTimeMillis()
@@ -301,9 +350,30 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 )
                 prevWaterfall = snap.waterfallRows
                 _uiState.update { it.copy(snapshot = snap) }
+
+                if (_uiState.value.followCall && autoTuneTarget == null) {
+                    val candidate = pickFollowChannel(
+                        snapshot = snap,
+                        nowMs = now,
+                        lastTimedOutChannel = followLastTimedOutChannel,
+                        lastTimedOutAtMs = followLastTimedOutAtMs
+                    )
+                    if (candidate != null) {
+                        autoTuneTarget = candidate
+                        hackRf.stop()
+                    }
+                }
             }
             val err = hackRf.lastError
             hackRf.close()
+            val targetIdx = autoTuneTarget
+            if (targetIdx != null && _uiState.value.followCall) {
+                val chNum = _uiState.value.activeBand.channels().getOrNull(targetIdx)?.number ?: targetIdx
+                appendAudit(AuditSeverity.INFO, "Follow call: auto-tuning to Ch $chNum")
+                sdrJob = null
+                tuneChannel(targetIdx)
+                return@launch
+            }
             _uiState.update {
                 it.copy(
                     mode = CaptureMode.IDLE,
@@ -381,11 +451,18 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         val liveParts = linkedMapOf<Int, PartInfo>()
         var livePktCount = 0L
         var liveAudioFrames = 0L
+        var followHadVoice = false
+        var lastVoiceSeenMs = 0L
+        var returnToWideband = false
 
         val receiver = DectPacketReceiver(
             onPacket = { pkt ->
                 livePktCount++
                 liveParts[pkt.partSnapshot.rxId] = pkt.partSnapshot
+                if (pkt.partSnapshot.voicePresent || pkt.pcm80 != null) {
+                    followHadVoice = true
+                    lastVoiceSeenMs = System.currentTimeMillis()
+                }
 
                 // Optional live PCAP write (includes signaling/idle & decrypted B-field when key active)
                 runCatching {
@@ -481,11 +558,26 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         sdrJob = viewModelScope.launch {
             hackRf.streamReceiveLoop(bufferSizeBytes = 65_536) { buf, n ->
                 receiver.processCs8Buffer(buf, n, _uiState.value.dcBlockEnabled)
+                if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastVoiceSeenMs > FOLLOW_TIMEOUT_MS) {
+                        returnToWideband = true
+                        followLastTimedOutChannel = channelIndex
+                        followLastTimedOutAtMs = now
+                        hackRf.stop()
+                    }
+                }
             }
             activeReceiver = null
             audioTrack.stop()
             val err = hackRf.lastError
             hackRf.close()
+            if (returnToWideband && _uiState.value.followCall) {
+                appendAudit(AuditSeverity.INFO, "Follow call: voice lost on Ch ${ch.number}, returning to wideband scan")
+                sdrJob = null
+                startWidebandScan()
+                return@launch
+            }
             _uiState.update {
                 it.copy(
                     isAudioPlaying = false,
