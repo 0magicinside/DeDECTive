@@ -258,7 +258,7 @@ Java_com_dedective_app_core_NativeCryptoAttack_nativeComboSweep(
     uint8_t xv = 0;
     uint16_t cnt = 0;
     uint8_t ck[DSC_KEY_BYTES] = {0};
-    if (!dsaa_search_combo_pin_prng((int)pinStart, (int)pinEnd, &auth, pin, &xv, &cnt, ck)) {
+    if (!dsaa_search_combo_pin_prng(&auth, (int)pinStart, (int)pinEnd, pin, ck, &xv, &cnt)) {
         return NULL;
     }
 

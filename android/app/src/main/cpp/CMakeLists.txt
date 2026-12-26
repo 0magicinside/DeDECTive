@@ -25,7 +25,7 @@ target_compile_options(dedective_native PRIVATE
 )
 
 # OpenMP acceleration (bit-sliced DSC solver + PRNG/combo sweeps)
-find_package(OpenMP C QUIET)
+find_package(OpenMP COMPONENTS C QUIET)
 if(OpenMP_C_FOUND)
     target_link_libraries(dedective_native PRIVATE OpenMP::OpenMP_C)
     if(ANDROID)
