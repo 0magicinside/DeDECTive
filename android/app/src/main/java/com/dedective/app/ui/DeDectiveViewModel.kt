@@ -25,6 +25,7 @@ import com.dedective.app.core.NativeCryptoAttack
 import com.dedective.app.core.PartInfo
 import com.dedective.app.core.PartType
 import com.dedective.app.core.PcapAuditSummary
+import com.dedective.app.core.RtlTcpSource
 import com.dedective.app.core.SourceType
 import com.dedective.app.core.UsbDeviceDiagnostic
 import com.dedective.app.core.UsbSdrDetector
@@ -108,7 +109,9 @@ data class DeDectiveUiState(
     val recoveryRes1Hex: String = "",
     val recoveryPinOrAc: String = "0000",
     val recoveryPinStart: String = "0",
-    val recoveryPinEnd: String = "9999"
+    val recoveryPinEnd: String = "9999",
+    val rtlTcpHost: String = "127.0.0.1",
+    val rtlTcpPort: String = "1234"
 )
 
 class DeDectiveViewModel(application: Application) : AndroidViewModel(application) {
@@ -117,6 +120,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val dsp = WidebandDsp()
     private val hackRf = HackRfUsbSource(application)
+    private val rtlTcp = RtlTcpSource()
     private val audioTrack = DectAudioTrack()
     private var playbackJob: Job? = null
     private var audioJob: Job? = null
@@ -239,11 +243,22 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(selectedSource = source) }
     }
 
+    fun setRtlTcpHost(host: String) {
+        _uiState.update { it.copy(rtlTcpHost = host) }
+    }
+
+    fun setRtlTcpPort(port: String) {
+        _uiState.update { it.copy(rtlTcpPort = port.filter { ch -> ch.isDigit() }.take(5)) }
+    }
+
     fun setLnaGain(value: Int) {
         val clamped = value.coerceIn(0, 40)
         _uiState.update { it.copy(lnaGain = clamped) }
         if (_uiState.value.mode != CaptureMode.IDLE) {
-            viewModelScope.launch(Dispatchers.IO) { hackRf.setLnaGain(clamped) }
+            viewModelScope.launch(Dispatchers.IO) {
+                hackRf.setLnaGain(clamped)
+                rtlTcp.setGainTenthsDb(clamped * 10)
+            }
         }
     }
 
@@ -289,10 +304,19 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(connectedSdrs = sdrs, usbDiagnostics = diagnostics) }
 
         val hackRfConnected = sdrs.any { it.sourceType == SourceType.HACKRF }
+        val rtlUsbConnected = sdrs.any { it.sourceType == SourceType.RTL_SDR }
+        val useRtlTcp = _uiState.value.selectedSource == SourceType.RTL_SDR ||
+            (_uiState.value.selectedSource == SourceType.AUTO && !hackRfConnected && rtlUsbConnected)
+
+        if (useRtlTcp) {
+            startRtlTcpHoppingScan()
+            return
+        }
+
         if (!hackRfConnected) {
             _uiState.update {
                 it.copy(
-                    lastError = "No HackRF One detected via USB OTG. Connect a HackRF One (with USB permission granted in Settings), or use \"Load IQ File\" / \"Open PCAP\".",
+                    lastError = "No HackRF One detected via USB OTG. Connect a HackRF One, select RTL2832U / E4000 (rtl_tcp) in Settings, or use \"Load IQ File\" / \"Open PCAP\".",
                     mode = CaptureMode.IDLE
                 )
             }
@@ -384,6 +408,126 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun startRtlTcpHoppingScan() {
+        val state = _uiState.value
+        val band = state.activeBand
+        val bandChannels = band.channels()
+        val host = state.rtlTcpHost.ifBlank { "127.0.0.1" }
+        val port = state.rtlTcpPort.toIntOrNull()?.coerceIn(1, 65535) ?: 1234
+
+        _uiState.update {
+            it.copy(
+                mode = CaptureMode.WIDEBAND,
+                lastError = null,
+                statusMessage = "Connecting to rtl_tcp ($host:$port)..."
+            )
+        }
+
+        sdrJob = viewModelScope.launch {
+            if (!rtlTcp.connect(host, port)) {
+                _uiState.update {
+                    it.copy(
+                        mode = CaptureMode.IDLE,
+                        lastError = rtlTcp.lastError
+                    )
+                }
+                return@launch
+            }
+
+            withContext(Dispatchers.IO) {
+                rtlTcp.setSampleRate(RtlTcpSource.RTL_DECT_SAMPLE_RATE)
+                rtlTcp.setGainMode(true)
+                rtlTcp.setGainTenthsDb(state.lnaGain * 10)
+                rtlTcp.setAgcMode(false)
+                rtlTcp.setFrequency(bandChannels[0].freqHz)
+            }
+
+            val tunerInfo = rtlTcp.tunerName
+            rtlTcp.tunerWarning?.let { warn ->
+                appendAudit(AuditSeverity.WARN, warn)
+            }
+            appendAudit(AuditSeverity.INFO, "RTL-TCP hopping scan started ($host:$port, tuner=$tunerInfo, ${band.displayName})")
+            _uiState.update {
+                it.copy(
+                    statusMessage = "RTL2832U ($tunerInfo) hopping ${band.shortName} @ $host:$port"
+                )
+            }
+
+            val chPowers = FloatArray(bandChannels.size) { -100f }
+            val chActive = BooleanArray(bandChannels.size) { false }
+            var currentIdx = 0
+            var hopStartMs = System.currentTimeMillis()
+            var autoTuneTarget: Int? = null
+
+            rtlTcp.streamReceiveLoop(bufferSizeBytes = 32_768) { buf, n ->
+                if (n < 256) return@streamReceiveLoop
+                val now = System.currentTimeMillis()
+                val pDb = RtlTcpSource.measureCu8PowerDb(buf, n)
+                chPowers[currentIdx] = if (chPowers[currentIdx] <= -99f) pDb else (chPowers[currentIdx] * 0.6f + pDb * 0.4f)
+
+                if (now - hopStartMs >= 180L) {
+                    val sorted = chPowers.sortedArray()
+                    val noiseFloor = sorted[sorted.size / 2]
+                    val views = bandChannels.mapIndexed { idx, ch ->
+                        val rel = chPowers[idx] - noiseFloor
+                        chActive[idx] = if (chActive[idx]) rel >= 4.0f else rel >= 7.0f
+                        WidebandChannelView(
+                            channelNumber = ch.number,
+                            freqHz = ch.freqHz,
+                            smoothedPowerDb = chPowers[idx],
+                            relativePowerDb = rel,
+                            active = chActive[idx]
+                        )
+                    }
+                    val snap = WidebandSnapshot(
+                        ready = true,
+                        bufferedSamples = n / 2,
+                        noiseFloorDb = noiseFloor,
+                        channels = views,
+                        sourceLabel = "RTL2832U ($tunerInfo)"
+                    )
+                    _uiState.update { it.copy(snapshot = snap) }
+
+                    if (_uiState.value.followCall && autoTuneTarget == null) {
+                        val candidate = pickFollowChannel(
+                            snapshot = snap,
+                            nowMs = now,
+                            lastTimedOutChannel = followLastTimedOutChannel,
+                            lastTimedOutAtMs = followLastTimedOutAtMs
+                        )
+                        if (candidate != null) {
+                            autoTuneTarget = candidate
+                            rtlTcp.stop()
+                            return@streamReceiveLoop
+                        }
+                    }
+
+                    currentIdx = (currentIdx + 1) % bandChannels.size
+                    rtlTcp.setFrequency(bandChannels[currentIdx].freqHz)
+                    hopStartMs = now
+                }
+            }
+
+            val err = rtlTcp.lastError
+            rtlTcp.close()
+            val targetIdx = autoTuneTarget
+            if (targetIdx != null && _uiState.value.followCall) {
+                val chNum = bandChannels.getOrNull(targetIdx)?.number ?: targetIdx
+                appendAudit(AuditSeverity.INFO, "Follow call: auto-tuning RTL2832U to Ch $chNum")
+                sdrJob = null
+                tuneChannel(targetIdx)
+                return@launch
+            }
+            _uiState.update {
+                it.copy(
+                    mode = CaptureMode.IDLE,
+                    lastError = err,
+                    statusMessage = if (err == null) "RTL-TCP scan stopped" else err
+                )
+            }
+        }
+    }
+
     fun stopCapture() {
         playbackJob?.cancel()
         playbackJob = null
@@ -391,6 +535,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         sdrJob = null
         hackRf.stop()
         hackRf.close()
+        rtlTcp.stop()
+        rtlTcp.close()
         stopPcapAudio()
         _uiState.update {
             it.copy(
@@ -411,8 +557,15 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         sdrJob = null
         hackRf.stop()
         hackRf.close()
+        rtlTcp.stop()
+        rtlTcp.close()
 
-        val hasHackRf = UsbSdrDetector.scanConnectedSdrs(getApplication()).any { it.sourceType == SourceType.HACKRF }
+        val sdrs = UsbSdrDetector.scanConnectedSdrs(getApplication())
+        val hasHackRf = sdrs.any { it.sourceType == SourceType.HACKRF }
+        val hasRtlUsb = sdrs.any { it.sourceType == SourceType.RTL_SDR }
+        val useRtlTcp = _uiState.value.selectedSource == SourceType.RTL_SDR ||
+            (_uiState.value.selectedSource == SourceType.AUTO && !hasHackRf && hasRtlUsb)
+
         _uiState.update {
             it.copy(
                 tunedChannelIndex = channelIndex,
@@ -423,24 +576,26 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         }
         appendAudit(AuditSeverity.INFO, "Tuned monitor to Ch ${ch.number} (${ch.formattedMhz} MHz)")
 
-        if (!hasHackRf) return
+        if (!useRtlTcp && !hasHackRf) return
 
-        // Start real live HackRF One narrowband unencrypted DECT receive + G.721 AudioTrack
         val state = _uiState.value
-        if (!hackRf.openFirstHackRf()) {
-            _uiState.update { it.copy(lastError = hackRf.lastError) }
-            return
-        }
-        val ok = hackRf.setSampleRate(DectConstants.SAMPLE_RATE) &&
-            hackRf.setFrequency(ch.freqHz) &&
-            hackRf.setLnaGain(state.lnaGain) &&
-            hackRf.setVgaGain(state.vgaGain) &&
-            hackRf.setAmpEnable(state.ampEnabled)
-        if (!ok) {
-            val err = hackRf.lastError ?: "Failed to tune HackRF to ${ch.formattedMhz} MHz"
-            hackRf.close()
-            _uiState.update { it.copy(lastError = err) }
-            return
+        if (!useRtlTcp) {
+            // Start real live HackRF One narrowband DECT receive + G.721/G.722 AudioTrack
+            if (!hackRf.openFirstHackRf()) {
+                _uiState.update { it.copy(lastError = hackRf.lastError) }
+                return
+            }
+            val ok = hackRf.setSampleRate(DectConstants.SAMPLE_RATE) &&
+                hackRf.setFrequency(ch.freqHz) &&
+                hackRf.setLnaGain(state.lnaGain) &&
+                hackRf.setVgaGain(state.vgaGain) &&
+                hackRf.setAmpEnable(state.ampEnabled)
+            if (!ok) {
+                val err = hackRf.lastError ?: "Failed to tune HackRF to ${ch.formattedMhz} MHz"
+                hackRf.close()
+                _uiState.update { it.copy(lastError = err) }
+                return
+            }
         }
 
         audioTrack.applyGain(state.audioEnabled, state.audioMuted, state.audioVolume)
@@ -556,6 +711,69 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         sdrJob = viewModelScope.launch {
+            if (useRtlTcp) {
+                val host = state.rtlTcpHost.ifBlank { "127.0.0.1" }
+                val port = state.rtlTcpPort.toIntOrNull()?.coerceIn(1, 65535) ?: 1234
+                if (!rtlTcp.connect(host, port)) {
+                    activeReceiver = null
+                    audioTrack.stop()
+                    _uiState.update {
+                        it.copy(
+                            isAudioPlaying = false,
+                            lastError = rtlTcp.lastError
+                        )
+                    }
+                    return@launch
+                }
+                withContext(Dispatchers.IO) {
+                    rtlTcp.setSampleRate(RtlTcpSource.RTL_DECT_SAMPLE_RATE)
+                    rtlTcp.setGainMode(true)
+                    rtlTcp.setGainTenthsDb(state.lnaGain * 10)
+                    rtlTcp.setAgcMode(false)
+                    rtlTcp.setFrequency(ch.freqHz)
+                }
+                val tunerInfo = rtlTcp.tunerName
+                rtlTcp.tunerWarning?.let { warn -> appendAudit(AuditSeverity.WARN, warn) }
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "RTL2832U ($tunerInfo) RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (state.d80Enabled) "D80/G.722" else "P32/G.721"})"
+                    )
+                }
+                val cs8Buf = ByteArray(65_536)
+                rtlTcp.streamReceiveLoop(bufferSizeBytes = 32_768) { buf, n ->
+                    val cs8Len = RtlTcpSource.cu8ToCs8Upsample2x(buf, n, cs8Buf)
+                    if (cs8Len > 0) {
+                        receiver.processCs8Buffer(cs8Buf, cs8Len, _uiState.value.dcBlockEnabled)
+                    }
+                    if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastVoiceSeenMs > FOLLOW_TIMEOUT_MS) {
+                            returnToWideband = true
+                            followLastTimedOutChannel = channelIndex
+                            followLastTimedOutAtMs = now
+                            rtlTcp.stop()
+                        }
+                    }
+                }
+                activeReceiver = null
+                audioTrack.stop()
+                val err = rtlTcp.lastError
+                rtlTcp.close()
+                if (returnToWideband && _uiState.value.followCall) {
+                    appendAudit(AuditSeverity.INFO, "Follow call: voice lost on Ch ${ch.number}, returning to RTL-TCP scan")
+                    sdrJob = null
+                    startWidebandScan()
+                    return@launch
+                }
+                _uiState.update {
+                    it.copy(
+                        isAudioPlaying = false,
+                        lastError = err ?: it.lastError
+                    )
+                }
+                return@launch
+            }
+
             hackRf.streamReceiveLoop(bufferSizeBytes = 65_536) { buf, n ->
                 receiver.processCs8Buffer(buf, n, _uiState.value.dcBlockEnabled)
                 if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
@@ -593,6 +811,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         sdrJob = null
         hackRf.stop()
         hackRf.close()
+        rtlTcp.stop()
+        rtlTcp.close()
         stopPcapAudio()
         _uiState.update {
             it.copy(
@@ -1308,6 +1528,151 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     recoveryOutput = res ?: "",
                     recoveredCkHex = ck
                 )
+            }
+        }
+    }
+
+    fun runAutoRecover() {
+        if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
+        val s = _uiState.value
+        recoveryJob?.cancel()
+        _uiState.update {
+            it.copy(
+                recoveryBusy = true,
+                recoveredCkHex = "",
+                recoveryOutput = "",
+                recoveryStatus = "Auto Recover: checking available inputs..."
+            )
+        }
+        recoveryJob = viewModelScope.launch {
+            val tried = mutableListOf<String>()
+            var matchedStatus: String? = null
+            var matchedOutput = ""
+            var matchedCk = ""
+
+            val hasAuth = s.recoveryRsAuthHex.trim().length == 16 &&
+                s.recoveryRandFHex.trim().length == 16 &&
+                s.recoveryRes1Hex.trim().length == 8
+
+            // 1. Fast 4-digit PIN sweep (if RS_pairing + auth fields present)
+            if (hasAuth && s.recoveryRsPairHex.trim().length == 16) {
+                tried += "PIN Sweep"
+                _uiState.update { it.copy(recoveryStatus = "Auto Recover [1/4]: 4-digit PIN sweep...") }
+                val res = withContext(Dispatchers.Default) {
+                    NativeCryptoAttack.nativePinSweep(
+                        s.recoveryRsPairHex,
+                        s.recoveryRsAuthHex,
+                        s.recoveryRandFHex,
+                        s.recoveryRes1Hex
+                    )
+                }
+                val ck = res?.substringAfter("CK:", "")?.takeIf { it.length == 16 } ?: ""
+                if (res != null && ck.isNotEmpty()) {
+                    matchedStatus = "Auto Recover: PIN sweep matched & key applied"
+                    matchedOutput = res
+                    matchedCk = ck
+                }
+            }
+
+            // 2. OpenMP vendor_A_PRNG sweep (user PIN/AC first, then top DECT default PINs)
+            if (matchedCk.isEmpty() && hasAuth) {
+                val topDefaultPins = listOf(
+                    "0000", "1234", "1111", "9999", "0001",
+                    "2222", "3333", "4444", "5555", "6666",
+                    "7777", "8888", "2580", "0852", "1212", "4321"
+                )
+                val pinsToTry = buildList {
+                    val custom = s.recoveryPinOrAc.trim()
+                    if (custom.isNotEmpty()) add(custom)
+                    for (p in topDefaultPins) {
+                        if (p != custom) add(p)
+                    }
+                }
+                tried += "PRNG Sweep (${pinsToTry.size} top PINs)"
+                for ((idx, pin) in pinsToTry.withIndex()) {
+                    if (!isActive || matchedCk.isNotEmpty()) break
+                    _uiState.update {
+                        it.copy(
+                            recoveryStatus = "Auto Recover [2/4]: vendor_A_PRNG sweep (PIN $pin, ${idx + 1}/${pinsToTry.size})..."
+                        )
+                    }
+                    val res = withContext(Dispatchers.Default) {
+                        NativeCryptoAttack.nativePrngSweep(
+                            pin,
+                            s.recoveryRsAuthHex,
+                            s.recoveryRandFHex,
+                            s.recoveryRes1Hex
+                        )
+                    }
+                    val ck = res?.substringAfter("CK:", "")?.takeIf { it.length == 16 } ?: ""
+                    if (res != null && ck.isNotEmpty()) {
+                        matchedStatus = "Auto Recover: vendor_A_PRNG matched (PIN $pin) & key applied"
+                        matchedOutput = "PIN:$pin|$res"
+                        matchedCk = ck
+                        break
+                    }
+                }
+            }
+
+            // 3. DSC Keystream solver on live captured B-fields
+            val liveKs = File(exportsDir(), "live_ks.bin")
+            if (matchedCk.isEmpty() && liveKs.exists() && liveKs.length() >= 49L) {
+                tried += "Live DSC Solver"
+                _uiState.update { it.copy(recoveryStatus = "Auto Recover [3/4]: DSC solver on live buffer...") }
+                val res = withContext(Dispatchers.Default) {
+                    NativeCryptoAttack.nativeSolveKs(liveKs.absolutePath)
+                }
+                if (res != null && res.length == 16) {
+                    matchedStatus = "Auto Recover: Live DSC key recovered & applied"
+                    matchedOutput = "CK:$res (live_ks.bin)"
+                    matchedCk = res
+                }
+            }
+
+            // 4. DSC Keystream solver on recorded PCAP
+            val pcapFile = getExportFile(s.pcapFileName)
+            if (matchedCk.isEmpty() && pcapFile != null && pcapFile.length() > 24L) {
+                tried += "PCAP DSC Solver"
+                _uiState.update { it.copy(recoveryStatus = "Auto Recover [4/4]: extracting & solving from PCAP...") }
+                val tmpKs = File(getApplication<Application>().cacheDir, "auto_pcap_ks.bin")
+                val res = withContext(Dispatchers.Default) {
+                    val count = NativeCryptoAttack.nativeExtractSilenceKsFromPcap(
+                        pcapFile.absolutePath,
+                        tmpKs.absolutePath
+                    )
+                    if (count > 0) NativeCryptoAttack.nativeSolveKs(tmpKs.absolutePath) else null
+                }
+                if (res != null && res.length == 16) {
+                    matchedStatus = "Auto Recover: PCAP DSC key recovered & applied"
+                    matchedOutput = "CK:$res (${pcapFile.name})"
+                    matchedCk = res
+                }
+            }
+
+            if (matchedCk.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        recoveryBusy = false,
+                        recoveryStatus = matchedStatus ?: "Auto Recover: key found & applied",
+                        recoveryOutput = matchedOutput,
+                        recoveredCkHex = matchedCk
+                    )
+                }
+                applyRecoveredKey()
+            } else {
+                val summary = if (tried.isEmpty()) {
+                    "Auto Recover: no inputs available (capture encrypted B-fields, record PCAP, or enter auth fields)"
+                } else {
+                    "Auto Recover: no key found (tried: ${tried.joinToString(", ")})"
+                }
+                _uiState.update {
+                    it.copy(
+                        recoveryBusy = false,
+                        recoveryStatus = summary,
+                        recoveryOutput = "",
+                        recoveredCkHex = ""
+                    )
+                }
             }
         }
     }

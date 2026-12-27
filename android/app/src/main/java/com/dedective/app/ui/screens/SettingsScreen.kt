@@ -67,6 +67,8 @@ fun SettingsScreen(
     onRequestUsbPermission: (String) -> Unit,
     onBandChange: (DectBand) -> Unit,
     onSourceChange: (SourceType) -> Unit,
+    onRtlTcpHostChange: (String) -> Unit,
+    onRtlTcpPortChange: (String) -> Unit,
     onIqFormatChange: (IqSampleFormat) -> Unit,
     onLnaChange: (Int) -> Unit,
     onVgaChange: (Int) -> Unit,
@@ -255,6 +257,37 @@ fun SettingsScreen(
                                     selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                                     selectedLabelColor = RfColors.Cyan
                                 )
+                            )
+                        }
+                    }
+
+                    if (state.selectedSource == SourceType.RTL_SDR) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "RTL2832U / E4000 via rtl_tcp (Android RTL2832U Driver app)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = RfColors.MutedText
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = state.rtlTcpHost,
+                                onValueChange = onRtlTcpHostChange,
+                                enabled = !locked,
+                                label = { Text("rtl_tcp Host", style = MaterialTheme.typography.labelSmall) },
+                                singleLine = true,
+                                modifier = Modifier.weight(2f)
+                            )
+                            OutlinedTextField(
+                                value = state.rtlTcpPort,
+                                onValueChange = onRtlTcpPortChange,
+                                enabled = !locked,
+                                label = { Text("Port", style = MaterialTheme.typography.labelSmall) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
                             )
                         }
                     }
