@@ -25,6 +25,7 @@ import com.dedective.app.core.NativeCryptoAttack
 import com.dedective.app.core.PartInfo
 import com.dedective.app.core.PartType
 import com.dedective.app.core.PcapAuditSummary
+import com.dedective.app.core.PlutoIioSource
 import com.dedective.app.core.RtlTcpSource
 import com.dedective.app.core.SourceType
 import com.dedective.app.core.UsbDeviceDiagnostic
@@ -111,7 +112,9 @@ data class DeDectiveUiState(
     val recoveryPinStart: String = "0",
     val recoveryPinEnd: String = "9999",
     val rtlTcpHost: String = "127.0.0.1",
-    val rtlTcpPort: String = "1234"
+    val rtlTcpPort: String = "1234",
+    val plutoHost: String = PlutoIioSource.DEFAULT_HOST,
+    val plutoPort: String = PlutoIioSource.DEFAULT_PORT.toString()
 )
 
 class DeDectiveViewModel(application: Application) : AndroidViewModel(application) {
@@ -121,6 +124,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     private val dsp = WidebandDsp()
     private val hackRf = HackRfUsbSource(application)
     private val rtlTcp = RtlTcpSource()
+    private val pluto = PlutoIioSource()
     private val audioTrack = DectAudioTrack()
     private var playbackJob: Job? = null
     private var audioJob: Job? = null
@@ -251,6 +255,14 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(rtlTcpPort = port.filter { ch -> ch.isDigit() }.take(5)) }
     }
 
+    fun setPlutoHost(host: String) {
+        _uiState.update { it.copy(plutoHost = host) }
+    }
+
+    fun setPlutoPort(port: String) {
+        _uiState.update { it.copy(plutoPort = port.filter { ch -> ch.isDigit() }.take(5)) }
+    }
+
     fun setLnaGain(value: Int) {
         val clamped = value.coerceIn(0, 40)
         _uiState.update { it.copy(lnaGain = clamped) }
@@ -258,6 +270,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             viewModelScope.launch(Dispatchers.IO) {
                 hackRf.setLnaGain(clamped)
                 rtlTcp.setGainTenthsDb(clamped * 10)
+                pluto.setManualGain(clamped)
             }
         }
     }
@@ -305,9 +318,16 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
         val hackRfConnected = sdrs.any { it.sourceType == SourceType.HACKRF }
         val rtlUsbConnected = sdrs.any { it.sourceType == SourceType.RTL_SDR }
+        val plutoUsbConnected = sdrs.any { it.sourceType == SourceType.PLUTO }
+        val usePluto = _uiState.value.selectedSource == SourceType.PLUTO ||
+            (_uiState.value.selectedSource == SourceType.AUTO && !hackRfConnected && !rtlUsbConnected && plutoUsbConnected)
         val useRtlTcp = _uiState.value.selectedSource == SourceType.RTL_SDR ||
             (_uiState.value.selectedSource == SourceType.AUTO && !hackRfConnected && rtlUsbConnected)
 
+        if (usePluto) {
+            startPlutoHoppingScan()
+            return
+        }
         if (useRtlTcp) {
             startRtlTcpHoppingScan()
             return
@@ -316,7 +336,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         if (!hackRfConnected) {
             _uiState.update {
                 it.copy(
-                    lastError = "No HackRF One detected via USB OTG. Connect a HackRF One, select RTL2832U / E4000 (rtl_tcp) in Settings, or use \"Load IQ File\" / \"Open PCAP\".",
+                    lastError = "No HackRF One detected via USB OTG. Connect a HackRF One, select RTL2832U / E4000 or PlutoSDR in Settings, or use \"Load IQ File\" / \"Open PCAP\".",
                     mode = CaptureMode.IDLE
                 )
             }
@@ -528,6 +548,120 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun startPlutoHoppingScan() {
+        val state = _uiState.value
+        val band = state.activeBand
+        val bandChannels = band.channels()
+        val host = state.plutoHost.ifBlank { PlutoIioSource.DEFAULT_HOST }
+        val port = state.plutoPort.toIntOrNull()?.coerceIn(1, 65535) ?: PlutoIioSource.DEFAULT_PORT
+
+        _uiState.update {
+            it.copy(
+                mode = CaptureMode.WIDEBAND,
+                lastError = null,
+                statusMessage = "Connecting to PlutoSDR ($host:$port)..."
+            )
+        }
+
+        sdrJob = viewModelScope.launch {
+            if (!pluto.connect(host, port)) {
+                _uiState.update {
+                    it.copy(
+                        mode = CaptureMode.IDLE,
+                        lastError = pluto.lastError
+                    )
+                }
+                return@launch
+            }
+
+            withContext(Dispatchers.IO) {
+                pluto.setSampleRate(DectConstants.SAMPLE_RATE)
+                pluto.setManualGain(state.lnaGain)
+                pluto.setFrequency(bandChannels[0].freqHz)
+            }
+
+            appendAudit(AuditSeverity.INFO, "PlutoSDR hopping scan started ($host:$port, ${band.displayName})")
+            _uiState.update {
+                it.copy(
+                    statusMessage = "PlutoSDR hopping ${band.shortName} @ $host:$port"
+                )
+            }
+
+            val chPowers = FloatArray(bandChannels.size) { -100f }
+            val chActive = BooleanArray(bandChannels.size) { false }
+            var currentIdx = 0
+            var hopStartMs = System.currentTimeMillis()
+            var autoTuneTarget: Int? = null
+
+            pluto.streamReceiveLoop(bufferSamples = PlutoIioSource.DEFAULT_BUFFER_SAMPLES) { buf, n ->
+                if (n < 256) return@streamReceiveLoop
+                val now = System.currentTimeMillis()
+                val pDb = PlutoIioSource.measureCs8PowerDb(buf, n)
+                chPowers[currentIdx] = if (chPowers[currentIdx] <= -99f) pDb else (chPowers[currentIdx] * 0.6f + pDb * 0.4f)
+
+                if (now - hopStartMs >= 180L) {
+                    val sorted = chPowers.sortedArray()
+                    val noiseFloor = sorted[sorted.size / 2]
+                    val views = bandChannels.mapIndexed { idx, ch ->
+                        val rel = chPowers[idx] - noiseFloor
+                        chActive[idx] = if (chActive[idx]) rel >= 4.0f else rel >= 7.0f
+                        WidebandChannelView(
+                            channelNumber = ch.number,
+                            freqHz = ch.freqHz,
+                            smoothedPowerDb = chPowers[idx],
+                            relativePowerDb = rel,
+                            active = chActive[idx]
+                        )
+                    }
+                    val snap = WidebandSnapshot(
+                        ready = true,
+                        bufferedSamples = n / 2,
+                        noiseFloorDb = noiseFloor,
+                        channels = views,
+                        sourceLabel = "PlutoSDR ($host)"
+                    )
+                    _uiState.update { it.copy(snapshot = snap) }
+
+                    if (_uiState.value.followCall && autoTuneTarget == null) {
+                        val candidate = pickFollowChannel(
+                            snapshot = snap,
+                            nowMs = now,
+                            lastTimedOutChannel = followLastTimedOutChannel,
+                            lastTimedOutAtMs = followLastTimedOutAtMs
+                        )
+                        if (candidate != null) {
+                            autoTuneTarget = candidate
+                            pluto.stop()
+                            return@streamReceiveLoop
+                        }
+                    }
+
+                    currentIdx = (currentIdx + 1) % bandChannels.size
+                    pluto.setFrequency(bandChannels[currentIdx].freqHz)
+                    hopStartMs = now
+                }
+            }
+
+            val err = pluto.lastError
+            pluto.close()
+            val targetIdx = autoTuneTarget
+            if (targetIdx != null && _uiState.value.followCall) {
+                val chNum = bandChannels.getOrNull(targetIdx)?.number ?: targetIdx
+                appendAudit(AuditSeverity.INFO, "Follow call: auto-tuning PlutoSDR to Ch $chNum")
+                sdrJob = null
+                tuneChannel(targetIdx)
+                return@launch
+            }
+            _uiState.update {
+                it.copy(
+                    mode = CaptureMode.IDLE,
+                    lastError = err,
+                    statusMessage = if (err == null) "PlutoSDR scan stopped" else err
+                )
+            }
+        }
+    }
+
     fun stopCapture() {
         playbackJob?.cancel()
         playbackJob = null
@@ -537,6 +671,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         hackRf.close()
         rtlTcp.stop()
         rtlTcp.close()
+        pluto.stop()
+        pluto.close()
         stopPcapAudio()
         _uiState.update {
             it.copy(
@@ -559,10 +695,15 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         hackRf.close()
         rtlTcp.stop()
         rtlTcp.close()
+        pluto.stop()
+        pluto.close()
 
         val sdrs = UsbSdrDetector.scanConnectedSdrs(getApplication())
         val hasHackRf = sdrs.any { it.sourceType == SourceType.HACKRF }
         val hasRtlUsb = sdrs.any { it.sourceType == SourceType.RTL_SDR }
+        val hasPlutoUsb = sdrs.any { it.sourceType == SourceType.PLUTO }
+        val usePluto = _uiState.value.selectedSource == SourceType.PLUTO ||
+            (_uiState.value.selectedSource == SourceType.AUTO && !hasHackRf && !hasRtlUsb && hasPlutoUsb)
         val useRtlTcp = _uiState.value.selectedSource == SourceType.RTL_SDR ||
             (_uiState.value.selectedSource == SourceType.AUTO && !hasHackRf && hasRtlUsb)
 
@@ -576,10 +717,10 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         }
         appendAudit(AuditSeverity.INFO, "Tuned monitor to Ch ${ch.number} (${ch.formattedMhz} MHz)")
 
-        if (!useRtlTcp && !hasHackRf) return
+        if (!usePluto && !useRtlTcp && !hasHackRf) return
 
         val state = _uiState.value
-        if (!useRtlTcp) {
+        if (!usePluto && !useRtlTcp) {
             // Start real live HackRF One narrowband DECT receive + G.721/G.722 AudioTrack
             if (!hackRf.openFirstHackRf()) {
                 _uiState.update { it.copy(lastError = hackRf.lastError) }
@@ -711,6 +852,61 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         sdrJob = viewModelScope.launch {
+            if (usePluto) {
+                val host = state.plutoHost.ifBlank { PlutoIioSource.DEFAULT_HOST }
+                val port = state.plutoPort.toIntOrNull()?.coerceIn(1, 65535) ?: PlutoIioSource.DEFAULT_PORT
+                if (!pluto.connect(host, port)) {
+                    activeReceiver = null
+                    audioTrack.stop()
+                    _uiState.update {
+                        it.copy(
+                            isAudioPlaying = false,
+                            lastError = pluto.lastError
+                        )
+                    }
+                    return@launch
+                }
+                withContext(Dispatchers.IO) {
+                    pluto.setSampleRate(DectConstants.SAMPLE_RATE)
+                    pluto.setManualGain(state.lnaGain)
+                    pluto.setFrequency(ch.freqHz)
+                }
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "PlutoSDR RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (state.d80Enabled) "D80/G.722" else "P32/G.721"})"
+                    )
+                }
+                pluto.streamReceiveLoop(bufferSamples = PlutoIioSource.DEFAULT_BUFFER_SAMPLES) { buf, n ->
+                    receiver.processCs8Buffer(buf, n, _uiState.value.dcBlockEnabled)
+                    if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastVoiceSeenMs > FOLLOW_TIMEOUT_MS) {
+                            returnToWideband = true
+                            followLastTimedOutChannel = channelIndex
+                            followLastTimedOutAtMs = now
+                            pluto.stop()
+                        }
+                    }
+                }
+                activeReceiver = null
+                audioTrack.stop()
+                val err = pluto.lastError
+                pluto.close()
+                if (returnToWideband && _uiState.value.followCall) {
+                    appendAudit(AuditSeverity.INFO, "Follow call: voice lost on Ch ${ch.number}, returning to PlutoSDR scan")
+                    sdrJob = null
+                    startWidebandScan()
+                    return@launch
+                }
+                _uiState.update {
+                    it.copy(
+                        isAudioPlaying = false,
+                        lastError = err ?: it.lastError
+                    )
+                }
+                return@launch
+            }
+
             if (useRtlTcp) {
                 val host = state.rtlTcpHost.ifBlank { "127.0.0.1" }
                 val port = state.rtlTcpPort.toIntOrNull()?.coerceIn(1, 65535) ?: 1234
@@ -813,6 +1009,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         hackRf.close()
         rtlTcp.stop()
         rtlTcp.close()
+        pluto.stop()
+        pluto.close()
         stopPcapAudio()
         _uiState.update {
             it.copy(
