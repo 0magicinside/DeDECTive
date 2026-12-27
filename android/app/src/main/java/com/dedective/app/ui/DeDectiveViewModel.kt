@@ -1376,11 +1376,11 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
             // 3. DSC Keystream solver on live captured B-fields
             val liveKs = File(exportsDir(), "live_ks.bin")
-            if (matchedCk.isEmpty() && liveKs.exists() && liveKs.length() > 0L) {
+            if (matchedCk.isEmpty() && liveKs.exists() && liveKs.length() >= 49L) {
                 tried += "Live DSC Solver"
                 _uiState.update { it.copy(recoveryStatus = "Auto Recover [3/4]: DSC solver on live buffer...") }
                 val res = withContext(Dispatchers.Default) {
-                    NativeCryptoAttack.nativeSolveDscFile(liveKs.absolutePath)
+                    NativeCryptoAttack.nativeSolveKs(liveKs.absolutePath)
                 }
                 if (res != null && res.length == 16) {
                     matchedStatus = "Auto Recover: Live DSC key recovered & applied"
@@ -1390,17 +1390,17 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             // 4. DSC Keystream solver on recorded PCAP
-            val pcapFile = File(exportsDir(), s.pcapPath.ifBlank { "capture.pcap" })
-            if (matchedCk.isEmpty() && pcapFile.exists() && pcapFile.length() > 24L) {
+            val pcapFile = getExportFile(s.pcapFileName)
+            if (matchedCk.isEmpty() && pcapFile != null && pcapFile.length() > 24L) {
                 tried += "PCAP DSC Solver"
                 _uiState.update { it.copy(recoveryStatus = "Auto Recover [4/4]: extracting & solving from PCAP...") }
-                val tmpKs = File(exportsDir(), "auto_pcap_ks.bin")
+                val tmpKs = File(getApplication<Application>().cacheDir, "auto_pcap_ks.bin")
                 val res = withContext(Dispatchers.Default) {
                     val count = NativeCryptoAttack.nativeExtractSilenceKsFromPcap(
                         pcapFile.absolutePath,
                         tmpKs.absolutePath
                     )
-                    if (count > 0) NativeCryptoAttack.nativeSolveDscFile(tmpKs.absolutePath) else null
+                    if (count > 0) NativeCryptoAttack.nativeSolveKs(tmpKs.absolutePath) else null
                 }
                 if (res != null && res.length == 16) {
                     matchedStatus = "Auto Recover: PCAP DSC key recovered & applied"

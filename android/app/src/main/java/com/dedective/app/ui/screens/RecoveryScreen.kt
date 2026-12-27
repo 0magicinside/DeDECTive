@@ -62,7 +62,7 @@ fun RecoveryScreen(
         Button(
             onClick = onAutoRecover,
             enabled = NativeCryptoAttack.isLoaded && !state.recoveryBusy,
-            colors = ButtonDefaults.buttonColors(containerColor = RfColors.Green),
+            colors = ButtonDefaults.buttonColors(containerColor = RfColors.SignalGreen),
             modifier = Modifier.fillMaxWidth()
         ) {
             Text("Auto Recover (Try All & Apply Key)")
