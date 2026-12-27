@@ -45,6 +45,7 @@ fun RecoveryScreen(
     onRunPinSweep: () -> Unit,
     onRunPrngSweep: () -> Unit,
     onRunComboSweep: () -> Unit,
+    onAutoRecover: () -> Unit,
     onRunBenchmark: () -> Unit,
     onApplyRecoveredKey: () -> Unit,
     onCancelRecovery: () -> Unit,
@@ -57,6 +58,16 @@ fun RecoveryScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // 0. One-Tap Auto Recover
+        Button(
+            onClick = onAutoRecover,
+            enabled = NativeCryptoAttack.isLoaded && !state.recoveryBusy,
+            colors = ButtonDefaults.buttonColors(containerColor = RfColors.Green),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Auto Recover (Try All & Apply Key)")
+        }
+
         // 1. Native Engine Status & Benchmark
         Card(
             colors = CardDefaults.cardColors(containerColor = RfColors.PanelBg),

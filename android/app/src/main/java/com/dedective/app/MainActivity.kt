@@ -346,6 +346,7 @@ private fun DeDectiveApp(
                         onRunPinSweep = viewModel::runPinSweep,
                         onRunPrngSweep = viewModel::runPrngSweep,
                         onRunComboSweep = viewModel::runComboSweep,
+                        onAutoRecover = viewModel::runAutoRecover,
                         onRunBenchmark = viewModel::runCryptoBenchmark,
                         onApplyRecoveredKey = viewModel::applyRecoveredKey,
                         onCancelRecovery = viewModel::cancelRecoveryTask,
