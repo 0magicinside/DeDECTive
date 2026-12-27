@@ -36,6 +36,7 @@ import com.dedective.app.core.WidebandDsp
 import com.dedective.app.core.WidebandSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -460,77 +461,86 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 return@launch
             }
 
-            withContext(Dispatchers.IO) {
-                rtlUsb.setSampleRate(RtlTcpSource.RTL_DECT_SAMPLE_RATE)
-                rtlUsb.setGainMode(true)
-                rtlUsb.setGainTenthsDb(state.lnaGain * 10)
-                rtlUsb.setFrequency(bandChannels[0].freqHz)
-            }
-
-            val tunerInfo = rtlUsb.tunerName
-            rtlUsb.tunerWarning?.let { warn -> appendAudit(AuditSeverity.WARN, warn) }
-            appendAudit(AuditSeverity.INFO, "RTL2832U USB-OTG hopping scan started (tuner=$tunerInfo, ${band.displayName})")
-            _uiState.update {
-                it.copy(statusMessage = "RTL2832U ($tunerInfo, USB) hopping ${band.shortName}")
-            }
-
-            val chPowers = FloatArray(bandChannels.size) { -100f }
-            val chActive = BooleanArray(bandChannels.size) { false }
-            var currentIdx = 0
-            var hopStartMs = System.currentTimeMillis()
             var autoTuneTarget: Int? = null
-
-            rtlUsb.streamReceiveLoop(bufferSizeBytes = 32_768) { buf, n ->
-                if (n < 256) return@streamReceiveLoop
-                val now = System.currentTimeMillis()
-                val pDb = RtlTcpSource.measureCu8PowerDb(buf, n)
-                chPowers[currentIdx] = if (chPowers[currentIdx] <= -99f) pDb else (chPowers[currentIdx] * 0.6f + pDb * 0.4f)
-
-                if (now - hopStartMs >= 180L) {
-                    val sorted = chPowers.sortedArray()
-                    val noiseFloor = sorted[sorted.size / 2]
-                    val views = bandChannels.mapIndexed { idx, ch ->
-                        val rel = chPowers[idx] - noiseFloor
-                        chActive[idx] = if (chActive[idx]) rel >= 4.0f else rel >= 7.0f
-                        WidebandChannelView(
-                            channelNumber = ch.number,
-                            freqHz = ch.freqHz,
-                            smoothedPowerDb = chPowers[idx],
-                            relativePowerDb = rel,
-                            active = chActive[idx]
-                        )
+            try {
+                withContext(Dispatchers.IO) {
+                    rtlUsb.setSampleRate(RtlTcpSource.RTL_DECT_SAMPLE_RATE)
+                    if (state.lnaGain <= 0) {
+                        rtlUsb.setGainMode(false)
+                    } else {
+                        rtlUsb.setGainMode(true)
+                        rtlUsb.setGainTenthsDb(state.lnaGain * 10)
                     }
-                    val snap = WidebandSnapshot(
-                        ready = true,
-                        bufferedSamples = n / 2,
-                        noiseFloorDb = noiseFloor,
-                        channels = views,
-                        sourceLabel = "RTL2832U ($tunerInfo, USB)"
-                    )
-                    _uiState.update { it.copy(snapshot = snap) }
+                    rtlUsb.setFrequency(bandChannels[0].freqHz)
+                }
 
-                    if (_uiState.value.followCall && autoTuneTarget == null) {
-                        val candidate = pickFollowChannel(
-                            snapshot = snap,
-                            nowMs = now,
-                            lastTimedOutChannel = followLastTimedOutChannel,
-                            lastTimedOutAtMs = followLastTimedOutAtMs
-                        )
-                        if (candidate != null) {
-                            autoTuneTarget = candidate
-                            rtlUsb.stop()
-                            return@streamReceiveLoop
+                val tunerInfo = rtlUsb.tunerName
+                rtlUsb.tunerWarning?.let { warn -> appendAudit(AuditSeverity.WARN, warn) }
+                appendAudit(AuditSeverity.INFO, "RTL2832U USB-OTG hopping scan started (tuner=$tunerInfo, ${band.displayName})")
+                _uiState.update {
+                    it.copy(statusMessage = "RTL2832U ($tunerInfo, USB) hopping ${band.shortName}")
+                }
+
+                val chPowers = FloatArray(bandChannels.size) { -100f }
+                val chActive = BooleanArray(bandChannels.size) { false }
+                var currentIdx = 0
+                var hopStartMs = System.currentTimeMillis()
+
+                rtlUsb.streamReceiveLoop(bufferSizeBytes = 32_768) { buf, n ->
+                    if (n < 256) return@streamReceiveLoop
+                    val now = System.currentTimeMillis()
+                    val pDb = RtlTcpSource.measureCu8PowerDb(buf, n)
+                    chPowers[currentIdx] = if (chPowers[currentIdx] <= -99f) pDb else (chPowers[currentIdx] * 0.6f + pDb * 0.4f)
+
+                    if (now - hopStartMs >= 180L) {
+                        val sorted = chPowers.sortedArray()
+                        val noiseFloor = sorted[sorted.size / 2]
+                        val views = bandChannels.mapIndexed { idx, ch ->
+                            val rel = chPowers[idx] - noiseFloor
+                            chActive[idx] = if (chActive[idx]) rel >= 4.0f else rel >= 7.0f
+                            WidebandChannelView(
+                                channelNumber = ch.number,
+                                freqHz = ch.freqHz,
+                                smoothedPowerDb = chPowers[idx],
+                                relativePowerDb = rel,
+                                active = chActive[idx]
+                            )
                         }
-                    }
+                        val snap = WidebandSnapshot(
+                            ready = true,
+                            bufferedSamples = n / 2,
+                            noiseFloorDb = noiseFloor,
+                            channels = views,
+                            sourceLabel = "RTL2832U ($tunerInfo, USB)"
+                        )
+                        _uiState.update { it.copy(snapshot = snap) }
 
-                    currentIdx = (currentIdx + 1) % bandChannels.size
-                    rtlUsb.setFrequency(bandChannels[currentIdx].freqHz)
-                    hopStartMs = now
+                        if (_uiState.value.followCall && autoTuneTarget == null) {
+                            val candidate = pickFollowChannel(
+                                snapshot = snap,
+                                nowMs = now,
+                                lastTimedOutChannel = followLastTimedOutChannel,
+                                lastTimedOutAtMs = followLastTimedOutAtMs
+                            )
+                            if (candidate != null) {
+                                autoTuneTarget = candidate
+                                rtlUsb.stop()
+                                return@streamReceiveLoop
+                            }
+                        }
+
+                        currentIdx = (currentIdx + 1) % bandChannels.size
+                        rtlUsb.setFrequency(bandChannels[currentIdx].freqHz)
+                        hopStartMs = now
+                    }
+                }
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    rtlUsb.close()
                 }
             }
 
             val err = rtlUsb.lastError
-            rtlUsb.close()
             val targetIdx = autoTuneTarget
             if (targetIdx != null && _uiState.value.followCall) {
                 val chNum = bandChannels.getOrNull(targetIdx)?.number ?: targetIdx
@@ -786,16 +796,20 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     fun stopCapture() {
         playbackJob?.cancel()
         playbackJob = null
-        sdrJob?.cancel()
+        val prevJob = sdrJob
         sdrJob = null
         hackRf.stop()
         hackRf.close()
         rtlUsb.stop()
-        rtlUsb.close()
         rtlTcp.stop()
         rtlTcp.close()
         pluto.stop()
         pluto.close()
+        prevJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            prevJob?.join()
+            rtlUsb.close()
+        }
         stopPcapAudio()
         _uiState.update {
             it.copy(
@@ -812,16 +826,16 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         if (channelIndex !in bandChannels.indices) return
         val ch = bandChannels[channelIndex]
 
-        sdrJob?.cancel()
+        val prevJob = sdrJob
         sdrJob = null
         hackRf.stop()
         hackRf.close()
         rtlUsb.stop()
-        rtlUsb.close()
         rtlTcp.stop()
         rtlTcp.close()
         pluto.stop()
         pluto.close()
+        prevJob?.cancel()
 
         val sdrs = UsbSdrDetector.scanConnectedSdrs(getApplication())
         val hasHackRf = sdrs.any { it.sourceType == SourceType.HACKRF }
@@ -977,6 +991,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         sdrJob = viewModelScope.launch {
+            prevJob?.join()
             if (usePluto) {
                 val host = state.plutoHost.ifBlank { PlutoIioSource.DEFAULT_HOST }
                 val port = state.plutoPort.toIntOrNull()?.coerceIn(1, 65535) ?: PlutoIioSource.DEFAULT_PORT
@@ -1045,39 +1060,48 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     return@launch
                 }
-                withContext(Dispatchers.IO) {
-                    rtlUsb.setSampleRate(RtlTcpSource.RTL_DECT_SAMPLE_RATE)
-                    rtlUsb.setGainMode(true)
-                    rtlUsb.setGainTenthsDb(state.lnaGain * 10)
-                    rtlUsb.setFrequency(ch.freqHz)
-                }
-                val tunerInfo = rtlUsb.tunerName
-                rtlUsb.tunerWarning?.let { warn -> appendAudit(AuditSeverity.WARN, warn) }
-                _uiState.update {
-                    it.copy(
-                        statusMessage = "RTL2832U ($tunerInfo, USB) RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (state.d80Enabled) "D80/G.722" else "P32/G.721"})"
-                    )
-                }
-                val cs8Buf = ByteArray(65_536)
-                rtlUsb.streamReceiveLoop(bufferSizeBytes = 32_768) { buf, n ->
-                    val cs8Len = RtlTcpSource.cu8ToCs8Upsample2x(buf, n, cs8Buf)
-                    if (cs8Len > 0) {
-                        receiver.processCs8Buffer(cs8Buf, cs8Len, _uiState.value.dcBlockEnabled)
+                try {
+                    withContext(Dispatchers.IO) {
+                        rtlUsb.setSampleRate(RtlTcpSource.RTL_DECT_SAMPLE_RATE)
+                        if (state.lnaGain <= 0) {
+                            rtlUsb.setGainMode(false)
+                        } else {
+                            rtlUsb.setGainMode(true)
+                            rtlUsb.setGainTenthsDb(state.lnaGain * 10)
+                        }
+                        rtlUsb.setFrequency(ch.freqHz)
                     }
-                    if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastVoiceSeenMs > FOLLOW_TIMEOUT_MS) {
-                            returnToWideband = true
-                            followLastTimedOutChannel = channelIndex
-                            followLastTimedOutAtMs = now
-                            rtlUsb.stop()
+                    val tunerInfo = rtlUsb.tunerName
+                    rtlUsb.tunerWarning?.let { warn -> appendAudit(AuditSeverity.WARN, warn) }
+                    _uiState.update {
+                        it.copy(
+                            statusMessage = "RTL2832U ($tunerInfo, USB) RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (state.d80Enabled) "D80/G.722" else "P32/G.721"})"
+                        )
+                    }
+                    val cs8Buf = ByteArray(65_536)
+                    rtlUsb.streamReceiveLoop(bufferSizeBytes = 32_768) { buf, n ->
+                        val cs8Len = RtlTcpSource.cu8ToCs8Upsample2x(buf, n, cs8Buf)
+                        if (cs8Len > 0) {
+                            receiver.processCs8Buffer(cs8Buf, cs8Len, _uiState.value.dcBlockEnabled)
+                        }
+                        if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastVoiceSeenMs > FOLLOW_TIMEOUT_MS) {
+                                returnToWideband = true
+                                followLastTimedOutChannel = channelIndex
+                                followLastTimedOutAtMs = now
+                                rtlUsb.stop()
+                            }
                         }
                     }
+                } finally {
+                    activeReceiver = null
+                    audioTrack.stop()
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        rtlUsb.close()
+                    }
                 }
-                activeReceiver = null
-                audioTrack.stop()
                 val err = rtlUsb.lastError
-                rtlUsb.close()
                 if (returnToWideband && _uiState.value.followCall) {
                     appendAudit(AuditSeverity.INFO, "Follow call: voice lost on Ch ${ch.number}, returning to RTL2832U USB scan")
                     sdrJob = null
@@ -1189,16 +1213,20 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun backToScan() {
         activeReceiver = null
-        sdrJob?.cancel()
+        val prevJob = sdrJob
         sdrJob = null
         hackRf.stop()
         hackRf.close()
         rtlUsb.stop()
-        rtlUsb.close()
         rtlTcp.stop()
         rtlTcp.close()
         pluto.stop()
         pluto.close()
+        prevJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            prevJob?.join()
+            rtlUsb.close()
+        }
         stopPcapAudio()
         _uiState.update {
             it.copy(

@@ -5,6 +5,8 @@
 #ifdef HAVE_RTLSDR_ANDROID
 #include "rtl-sdr.h"
 extern int rtlsdr_open_fd(rtlsdr_dev_t **out_dev, int fd);
+extern int rtlsdr_read_sync_timeout(rtlsdr_dev_t *dev, void *buf, int len, int *n_read, unsigned int timeout_ms);
+extern int rtlsdr_set_nearest_gain(rtlsdr_dev_t *dev, int target_tenths_db);
 #endif
 
 JNIEXPORT jboolean JNICALL
@@ -104,7 +106,7 @@ Java_com_dedective_app_core_RtlSdrUsbSource_nativeSetGain(
 #ifdef HAVE_RTLSDR_ANDROID
     rtlsdr_dev_t *dev = (rtlsdr_dev_t *)(intptr_t)handle;
     if (!dev) return -1;
-    return (jint)rtlsdr_set_tuner_gain(dev, (int)gainTenthsDb);
+    return (jint)rtlsdr_set_nearest_gain(dev, (int)gainTenthsDb);
 #else
     (void)handle; (void)gainTenthsDb;
     return -1;
@@ -136,9 +138,10 @@ Java_com_dedective_app_core_RtlSdrUsbSource_nativeReadSync(
     jbyte *ptr = (*env)->GetByteArrayElements(env, buf, NULL);
     if (!ptr) return -1;
     int n_read = 0;
-    int rc = rtlsdr_read_sync(dev, ptr, (int)len, &n_read);
+    int rc = rtlsdr_read_sync_timeout(dev, ptr, (int)len, &n_read, 250);
     (*env)->ReleaseByteArrayElements(env, buf, ptr, 0);
-    return (rc == 0) ? (jint)n_read : (jint)rc;
+    if (n_read > 0) return (jint)n_read;
+    return (rc == 0) ? 0 : (jint)rc;
 #else
     (void)env; (void)handle; (void)buf; (void)len;
     return -1;
