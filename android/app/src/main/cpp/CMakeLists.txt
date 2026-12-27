@@ -49,7 +49,14 @@ if(ANDROID)
         GIT_TAG v2.0.2
         GIT_SHALLOW TRUE
     )
-    FetchContent_MakeAvailable(libusb_src rtlsdr_src)
+    FetchContent_GetProperties(libusb_src)
+    if(NOT libusb_src_POPULATED)
+        FetchContent_Populate(libusb_src)
+    endif()
+    FetchContent_GetProperties(rtlsdr_src)
+    if(NOT rtlsdr_src_POPULATED)
+        FetchContent_Populate(rtlsdr_src)
+    endif()
 
     add_library(usb1_android STATIC
         "${libusb_src_SOURCE_DIR}/libusb/core.c"
