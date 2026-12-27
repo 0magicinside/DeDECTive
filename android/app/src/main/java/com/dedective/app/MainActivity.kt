@@ -359,6 +359,8 @@ private fun DeDectiveApp(
                         onRequestUsbPermission = viewModel::requestUsbPermission,
                         onBandChange = viewModel::setBand,
                         onSourceChange = viewModel::setSourceType,
+                        onRtlTcpHostChange = viewModel::setRtlTcpHost,
+                        onRtlTcpPortChange = viewModel::setRtlTcpPort,
                         onIqFormatChange = viewModel::setIqFormat,
                         onLnaChange = viewModel::setLnaGain,
                         onVgaChange = viewModel::setVgaGain,

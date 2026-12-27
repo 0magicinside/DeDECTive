@@ -167,6 +167,7 @@ object UsbSdrDetector {
     private fun classify(vid: Int, pid: Int): SourceType? = when {
         vid == VID_HACKRF && (pid == PID_HACKRF_ONE || pid == PID_HACKRF_JAWBREAKER || pid == PID_RAD1O) ->
             SourceType.HACKRF
+        vid == 0x0BDA && (pid == 0x2838 || pid == 0x2832) -> SourceType.RTL_SDR
         vid == VID_SDRPLAY -> SourceType.SDRPLAY
         vid == VID_ANALOG_DEVICES && pid == PID_PLUTO_SDR -> SourceType.PLUTO
         else -> null

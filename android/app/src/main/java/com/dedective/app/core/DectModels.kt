@@ -9,6 +9,7 @@ enum class CaptureMode {
 enum class SourceType(val displayName: String) {
     AUTO("Auto (USB OTG)"),
     HACKRF("HackRF One"),
+    RTL_SDR("RTL2832U / E4000 (rtl_tcp)"),
     SDRPLAY("SDRplay RSP"),
     PLUTO("PlutoSDR (libiio)")
 }
