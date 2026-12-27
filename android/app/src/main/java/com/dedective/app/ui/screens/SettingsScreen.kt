@@ -69,6 +69,8 @@ fun SettingsScreen(
     onSourceChange: (SourceType) -> Unit,
     onRtlTcpHostChange: (String) -> Unit,
     onRtlTcpPortChange: (String) -> Unit,
+    onPlutoHostChange: (String) -> Unit,
+    onPlutoPortChange: (String) -> Unit,
     onIqFormatChange: (IqSampleFormat) -> Unit,
     onLnaChange: (Int) -> Unit,
     onVgaChange: (Int) -> Unit,
@@ -284,6 +286,37 @@ fun SettingsScreen(
                             OutlinedTextField(
                                 value = state.rtlTcpPort,
                                 onValueChange = onRtlTcpPortChange,
+                                enabled = !locked,
+                                label = { Text("Port", style = MaterialTheme.typography.labelSmall) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    if (state.selectedSource == SourceType.PLUTO) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "PlutoSDR via libiio network daemon (iiod, default 192.168.2.1:30431)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = RfColors.MutedText
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = state.plutoHost,
+                                onValueChange = onPlutoHostChange,
+                                enabled = !locked,
+                                label = { Text("PlutoSDR Host", style = MaterialTheme.typography.labelSmall) },
+                                singleLine = true,
+                                modifier = Modifier.weight(2f)
+                            )
+                            OutlinedTextField(
+                                value = state.plutoPort,
+                                onValueChange = onPlutoPortChange,
                                 enabled = !locked,
                                 label = { Text("Port", style = MaterialTheme.typography.labelSmall) },
                                 singleLine = true,

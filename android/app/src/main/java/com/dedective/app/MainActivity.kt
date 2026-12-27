@@ -361,6 +361,8 @@ private fun DeDectiveApp(
                         onSourceChange = viewModel::setSourceType,
                         onRtlTcpHostChange = viewModel::setRtlTcpHost,
                         onRtlTcpPortChange = viewModel::setRtlTcpPort,
+                        onPlutoHostChange = viewModel::setPlutoHost,
+                        onPlutoPortChange = viewModel::setPlutoPort,
                         onIqFormatChange = viewModel::setIqFormat,
                         onLnaChange = viewModel::setLnaGain,
                         onVgaChange = viewModel::setVgaGain,
