@@ -147,3 +147,37 @@ enum class AuditSeverity {
     WARN,
     ALERT
 }
+
+enum class FrameCategory(val label: String) {
+    VOICE("Voice"),
+    MAC("MAC")
+}
+
+data class DecodedFrameEntry(
+    val id: Long,
+    val timestampMs: Long,
+    val category: FrameCategory,
+    val label: String,
+    val detail: String,
+    val channel: Int,
+    val slot: Int,
+    val cipherActive: Boolean,
+    val aFieldHex: String,
+    val bFieldHex: String
+)
+
+enum class FindingSeverity(val label: String) {
+    CRITICAL("CRITICAL"),
+    HIGH("HIGH"),
+    MEDIUM("MEDIUM")
+}
+
+data class SecurityFinding(
+    val id: String,
+    val severity: FindingSeverity,
+    val title: String,
+    val target: String,
+    val description: String,
+    val remediation: String,
+    val verified: Boolean = false
+)
