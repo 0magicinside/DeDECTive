@@ -209,15 +209,23 @@ class RtlTcpSource {
             return outPos
         }
 
-        /** Computes mean RF power in dBFS from a .cu8 buffer. */
+        /** Computes DC-removed (AC) mean RF power in dBFS from a .cu8 buffer. */
         fun measureCu8PowerDb(cu8: ByteArray, length: Int): Float {
             val pairs = length / 2
             if (pairs <= 0) return -120f
+            var sumI = 0.0
+            var sumQ = 0.0
+            for (k in 0 until pairs) {
+                sumI += ((cu8[k * 2].toInt() and 0xFF) - 127.5) / 127.5
+                sumQ += ((cu8[k * 2 + 1].toInt() and 0xFF) - 127.5) / 127.5
+            }
+            val meanI = sumI / pairs
+            val meanQ = sumQ / pairs
             var sumSq = 0.0
             for (k in 0 until pairs) {
-                val i = ((cu8[k * 2].toInt() and 0xFF) - 127.5) / 127.5
-                val q = ((cu8[k * 2 + 1].toInt() and 0xFF) - 127.5) / 127.5
-                sumSq += i * i + q * q
+                val di = ((cu8[k * 2].toInt() and 0xFF) - 127.5) / 127.5 - meanI
+                val dq = ((cu8[k * 2 + 1].toInt() and 0xFF) - 127.5) / 127.5 - meanQ
+                sumSq += di * di + dq * dq
             }
             val meanPower = (sumSq / pairs).coerceAtLeast(1e-12)
             return (10.0 * kotlin.math.log10(meanPower)).toFloat()

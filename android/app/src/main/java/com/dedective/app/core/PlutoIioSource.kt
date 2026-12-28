@@ -280,15 +280,23 @@ class PlutoIioSource {
             return outPos
         }
 
-        /** Computes mean RF power in dBFS from a .cs8 buffer. */
+        /** Computes DC-removed (AC) mean RF power in dBFS from a .cs8 buffer. */
         fun measureCs8PowerDb(cs8: ByteArray, length: Int): Float {
             val pairs = length / 2
             if (pairs <= 0) return -120f
+            var sumI = 0.0
+            var sumQ = 0.0
+            for (k in 0 until pairs) {
+                sumI += cs8[k * 2].toDouble() / 128.0
+                sumQ += cs8[k * 2 + 1].toDouble() / 128.0
+            }
+            val meanI = sumI / pairs
+            val meanQ = sumQ / pairs
             var sumSq = 0.0
             for (k in 0 until pairs) {
-                val i = cs8[k * 2].toDouble() / 128.0
-                val q = cs8[k * 2 + 1].toDouble() / 128.0
-                sumSq += i * i + q * q
+                val di = cs8[k * 2].toDouble() / 128.0 - meanI
+                val dq = cs8[k * 2 + 1].toDouble() / 128.0 - meanQ
+                sumSq += di * di + dq * dq
             }
             val meanPower = (sumSq / pairs).coerceAtLeast(1e-12)
             return (10.0 * kotlin.math.log10(meanPower)).toFloat()
