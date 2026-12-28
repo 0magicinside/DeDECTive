@@ -126,6 +126,8 @@ class RtlTcpSource {
 
     fun setGainTenthsDb(gainTenthsDb: Int): Boolean = sendCommand(CMD_SET_GAIN, gainTenthsDb.coerceIn(0, 496))
 
+    fun setFreqCorrection(ppm: Int): Boolean = sendCommand(CMD_SET_FREQ_CORRECTION, ppm.coerceIn(-200, 200))
+
     fun setAgcMode(enabled: Boolean): Boolean = sendCommand(CMD_SET_AGC_MODE, if (enabled) 1 else 0)
 
     suspend fun streamReceiveLoop(
@@ -168,6 +170,48 @@ class RtlTcpSource {
         socket = null
     }
 
+    /**
+     * Stateful 2x linear upsampler (.cu8 at 2.304 MSPS -> .cs8 at 4.608 MSPS)
+     * that preserves the last sample across chunk boundaries to avoid periodic
+     * phase discontinuities in GFSK demodulation.
+     */
+    class Cu8Upsampler2x {
+        private var hasPrev = false
+        private var prevI = 0
+        private var prevQ = 0
+
+        fun reset() {
+            hasPrev = false
+            prevI = 0
+            prevQ = 0
+        }
+
+        fun process(cu8: ByteArray, length: Int, outCs8: ByteArray): Int {
+            val pairs = length / 2
+            if (pairs <= 0) return 0
+            var outPos = 0
+            var startIdx = 0
+            if (!hasPrev) {
+                prevI = (cu8[0].toInt() and 0xFF) - 128
+                prevQ = (cu8[1].toInt() and 0xFF) - 128
+                hasPrev = true
+                startIdx = 1
+            }
+            for (k in startIdx until pairs) {
+                val curI = (cu8[k * 2].toInt() and 0xFF) - 128
+                val curQ = (cu8[k * 2 + 1].toInt() and 0xFF) - 128
+                if (outPos + 4 > outCs8.size) break
+                outCs8[outPos++] = prevI.toByte()
+                outCs8[outPos++] = prevQ.toByte()
+                outCs8[outPos++] = ((prevI + curI) shr 1).toByte()
+                outCs8[outPos++] = ((prevQ + curQ) shr 1).toByte()
+                prevI = curI
+                prevQ = curQ
+            }
+            return outPos
+        }
+    }
+
     companion object {
         const val RTL_DECT_SAMPLE_RATE: Long = 2_304_000L // 2x DECT_SYMBOL_RATE (1,152,000 Hz)
         private const val CONNECT_TIMEOUT_MS = 3_000
@@ -177,12 +221,11 @@ class RtlTcpSource {
         private const val CMD_SET_SAMPLE_RATE = 0x02
         private const val CMD_SET_GAIN_MODE = 0x03
         private const val CMD_SET_GAIN = 0x04
+        private const val CMD_SET_FREQ_CORRECTION = 0x05
         private const val CMD_SET_AGC_MODE = 0x08
 
         /**
-         * Converts unsigned 8-bit I/Q (.cu8) at 2.304 MSPS to signed 8-bit I/Q (.cs8)
-         * at 4.608 MSPS using 2x linear interpolation.
-         * Returns the number of bytes written to [outCs8] (= evenBytes * 2).
+         * Stateless 2x linear upsampling helper (kept for convenience).
          */
         fun cu8ToCs8Upsample2x(
             cu8: ByteArray,
@@ -209,10 +252,13 @@ class RtlTcpSource {
             return outPos
         }
 
-        /** Computes DC-removed (AC) mean RF power in dBFS from a .cu8 buffer. */
+        /**
+         * Computes DC-removed, 3-tap low-pass filtered ([0.25, 0.5, 0.25]) mean RF power
+         * in dBFS from a .cu8 buffer to suppress E4000 Zero-IF DC offset and band-edge noise.
+         */
         fun measureCu8PowerDb(cu8: ByteArray, length: Int): Float {
             val pairs = length / 2
-            if (pairs <= 0) return -120f
+            if (pairs < 3) return -120f
             var sumI = 0.0
             var sumQ = 0.0
             for (k in 0 until pairs) {
@@ -221,13 +267,24 @@ class RtlTcpSource {
             }
             val meanI = sumI / pairs
             val meanQ = sumQ / pairs
+            var p2I = ((cu8[0].toInt() and 0xFF) - 127.5) / 127.5 - meanI
+            var p2Q = ((cu8[1].toInt() and 0xFF) - 127.5) / 127.5 - meanQ
+            var p1I = ((cu8[2].toInt() and 0xFF) - 127.5) / 127.5 - meanI
+            var p1Q = ((cu8[3].toInt() and 0xFF) - 127.5) / 127.5 - meanQ
             var sumSq = 0.0
-            for (k in 0 until pairs) {
-                val di = ((cu8[k * 2].toInt() and 0xFF) - 127.5) / 127.5 - meanI
-                val dq = ((cu8[k * 2 + 1].toInt() and 0xFF) - 127.5) / 127.5 - meanQ
-                sumSq += di * di + dq * dq
+            val count = pairs - 2
+            for (k in 2 until pairs) {
+                val curI = ((cu8[k * 2].toInt() and 0xFF) - 127.5) / 127.5 - meanI
+                val curQ = ((cu8[k * 2 + 1].toInt() and 0xFF) - 127.5) / 127.5 - meanQ
+                val fI = 0.25 * p2I + 0.5 * p1I + 0.25 * curI
+                val fQ = 0.25 * p2Q + 0.5 * p1Q + 0.25 * curQ
+                sumSq += fI * fI + fQ * fQ
+                p2I = p1I
+                p2Q = p1Q
+                p1I = curI
+                p1Q = curQ
             }
-            val meanPower = (sumSq / pairs).coerceAtLeast(1e-12)
+            val meanPower = (sumSq / count).coerceAtLeast(1e-12)
             return (10.0 * kotlin.math.log10(meanPower)).toFloat()
         }
     }

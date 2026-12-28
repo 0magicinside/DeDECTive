@@ -98,7 +98,7 @@ data class WidebandSnapshot(
     val fftDb: FloatArray = FloatArray(0),
     val waterfallRows: List<FloatArray> = emptyList(),
     val slotState: List<ByteArray> = List(DectConstants.NUM_DECT_CHANNELS) { ByteArray(DectConstants.DECT_SLOT_COUNT) },
-    val channels: List<WidebandChannelView> = DectBand.US.channels().map {
+    val channels: List<WidebandChannelView> = DectBand.EU.channels().map {
         WidebandChannelView(channelNumber = it.number, freqHz = it.freqHz)
     },
     val sourceLabel: String = "No file / hardware"

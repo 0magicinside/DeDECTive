@@ -43,6 +43,8 @@ import com.dedective.app.core.WidebandSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -65,7 +67,7 @@ data class DeDectiveUiState(
     val showDisclaimerDialog: Boolean = true,
     val currentTab: AppTab = AppTab.SCANNER,
     val mode: CaptureMode = CaptureMode.IDLE,
-    val activeBand: DectBand = DectBand.US,
+    val activeBand: DectBand = DectBand.EU,
     val selectedSource: SourceType = SourceType.AUTO,
     val connectedSdrs: List<DetectedUsbSdr> = emptyList(),
     val usbDiagnostics: List<UsbDeviceDiagnostic> = emptyList(),
@@ -121,6 +123,7 @@ data class DeDectiveUiState(
     val recoveryPinEnd: String = "9999",
     val rtlTcpHost: String = "127.0.0.1",
     val rtlTcpPort: String = "1234",
+    val rtlPpm: Int = 0,
     val plutoHost: String = PlutoIioSource.DEFAULT_HOST,
     val plutoPort: String = PlutoIioSource.DEFAULT_PORT.toString(),
     val wakeLockEnabled: Boolean = true,
@@ -292,6 +295,17 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setRtlTcpPort(port: String) {
         _uiState.update { it.copy(rtlTcpPort = port.filter { ch -> ch.isDigit() }.take(5)) }
+    }
+
+    fun setRtlPpm(ppm: Int) {
+        val clamped = ppm.coerceIn(-120, 120)
+        _uiState.update { it.copy(rtlPpm = clamped) }
+        if (_uiState.value.mode != CaptureMode.IDLE) {
+            viewModelScope.launch(Dispatchers.IO) {
+                rtlUsb.setFreqCorrection(clamped)
+                rtlTcp.setFreqCorrection(clamped)
+            }
+        }
     }
 
     fun setPlutoHost(host: String) {
@@ -663,6 +677,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 withContext(Dispatchers.IO) {
                     rtlUsb.setSampleRate(RtlTcpSource.RTL_DECT_SAMPLE_RATE)
+                    rtlUsb.setTunerBandwidth(RtlSdrUsbSource.DECT_TUNER_BW_HZ)
+                    if (state.rtlPpm != 0) rtlUsb.setFreqCorrection(state.rtlPpm)
                     if (state.lnaGain <= 0) {
                         rtlUsb.setGainMode(false)
                     } else {
@@ -790,8 +806,13 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
             withContext(Dispatchers.IO) {
                 rtlTcp.setSampleRate(RtlTcpSource.RTL_DECT_SAMPLE_RATE)
-                rtlTcp.setGainMode(true)
-                rtlTcp.setGainTenthsDb(state.lnaGain * 10)
+                if (state.rtlPpm != 0) rtlTcp.setFreqCorrection(state.rtlPpm)
+                if (state.lnaGain <= 0) {
+                    rtlTcp.setGainMode(false)
+                } else {
+                    rtlTcp.setGainMode(true)
+                    rtlTcp.setGainTenthsDb(state.lnaGain * 10)
+                }
                 rtlTcp.setAgcMode(false)
                 rtlTcp.setFrequency(bandChannels[0].freqHz)
             }
@@ -1303,6 +1324,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 try {
                     withContext(Dispatchers.IO) {
                         rtlUsb.setSampleRate(RtlTcpSource.RTL_DECT_SAMPLE_RATE)
+                        rtlUsb.setTunerBandwidth(RtlSdrUsbSource.DECT_TUNER_BW_HZ)
+                        if (state.rtlPpm != 0) rtlUsb.setFreqCorrection(state.rtlPpm)
                         if (state.lnaGain <= 0) {
                             rtlUsb.setGainMode(false)
                         } else {
@@ -1318,21 +1341,34 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                             statusMessage = "RTL2832U ($tunerInfo, USB) RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (state.d80Enabled) "D80/G.722" else "P32/G.721"})"
                         )
                     }
-                    val cs8Buf = ByteArray(65_536)
-                    rtlUsb.streamReceiveLoop(bufferSizeBytes = 32_768) { buf, n ->
-                        val cs8Len = RtlTcpSource.cu8ToCs8Upsample2x(buf, n, cs8Buf)
-                        if (cs8Len > 0) {
-                            receiver.processCs8Buffer(cs8Buf, cs8Len, _uiState.value.dcBlockEnabled)
-                        }
-                        if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
-                            val now = System.currentTimeMillis()
-                            if (now - lastVoiceSeenMs > FOLLOW_TIMEOUT_MS) {
-                                returnToWideband = true
-                                followLastTimedOutChannel = channelIndex
-                                followLastTimedOutAtMs = now
-                                rtlUsb.stop()
+                    val rxQueue = Channel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+                    val dspJob = viewModelScope.launch(Dispatchers.Default) {
+                        val upsampler = RtlTcpSource.Cu8Upsampler2x()
+                        val cs8Buf = ByteArray(65_536)
+                        for (chunk in rxQueue) {
+                            val cs8Len = upsampler.process(chunk, chunk.size, cs8Buf)
+                            if (cs8Len > 0) {
+                                receiver.processCs8Buffer(cs8Buf, cs8Len, _uiState.value.dcBlockEnabled)
+                            }
+                            if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
+                                val now = System.currentTimeMillis()
+                                if (now - lastVoiceSeenMs > FOLLOW_TIMEOUT_MS) {
+                                    returnToWideband = true
+                                    followLastTimedOutChannel = channelIndex
+                                    followLastTimedOutAtMs = now
+                                    rtlUsb.stop()
+                                    break
+                                }
                             }
                         }
+                    }
+                    try {
+                        rtlUsb.streamReceiveLoop(bufferSizeBytes = 32_768) { buf, n ->
+                            rxQueue.trySend(if (n == buf.size) buf.copyOf() else buf.copyOf(n))
+                        }
+                    } finally {
+                        rxQueue.close()
+                        dspJob.join()
                     }
                 } finally {
                     activeReceiver = null
@@ -1373,8 +1409,13 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 withContext(Dispatchers.IO) {
                     rtlTcp.setSampleRate(RtlTcpSource.RTL_DECT_SAMPLE_RATE)
-                    rtlTcp.setGainMode(true)
-                    rtlTcp.setGainTenthsDb(state.lnaGain * 10)
+                    if (state.rtlPpm != 0) rtlTcp.setFreqCorrection(state.rtlPpm)
+                    if (state.lnaGain <= 0) {
+                        rtlTcp.setGainMode(false)
+                    } else {
+                        rtlTcp.setGainMode(true)
+                        rtlTcp.setGainTenthsDb(state.lnaGain * 10)
+                    }
                     rtlTcp.setAgcMode(false)
                     rtlTcp.setFrequency(ch.freqHz)
                 }
@@ -1385,21 +1426,34 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                         statusMessage = "RTL2832U ($tunerInfo) RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (state.d80Enabled) "D80/G.722" else "P32/G.721"})"
                     )
                 }
-                val cs8Buf = ByteArray(65_536)
-                rtlTcp.streamReceiveLoop(bufferSizeBytes = 32_768) { buf, n ->
-                    val cs8Len = RtlTcpSource.cu8ToCs8Upsample2x(buf, n, cs8Buf)
-                    if (cs8Len > 0) {
-                        receiver.processCs8Buffer(cs8Buf, cs8Len, _uiState.value.dcBlockEnabled)
-                    }
-                    if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastVoiceSeenMs > FOLLOW_TIMEOUT_MS) {
-                            returnToWideband = true
-                            followLastTimedOutChannel = channelIndex
-                            followLastTimedOutAtMs = now
-                            rtlTcp.stop()
+                val rxQueue = Channel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+                val dspJob = viewModelScope.launch(Dispatchers.Default) {
+                    val upsampler = RtlTcpSource.Cu8Upsampler2x()
+                    val cs8Buf = ByteArray(65_536)
+                    for (chunk in rxQueue) {
+                        val cs8Len = upsampler.process(chunk, chunk.size, cs8Buf)
+                        if (cs8Len > 0) {
+                            receiver.processCs8Buffer(cs8Buf, cs8Len, _uiState.value.dcBlockEnabled)
+                        }
+                        if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastVoiceSeenMs > FOLLOW_TIMEOUT_MS) {
+                                returnToWideband = true
+                                followLastTimedOutChannel = channelIndex
+                                followLastTimedOutAtMs = now
+                                rtlTcp.stop()
+                                break
+                            }
                         }
                     }
+                }
+                try {
+                    rtlTcp.streamReceiveLoop(bufferSizeBytes = 32_768) { buf, n ->
+                        rxQueue.trySend(if (n == buf.size) buf.copyOf() else buf.copyOf(n))
+                    }
+                } finally {
+                    rxQueue.close()
+                    dspJob.join()
                 }
                 activeReceiver = null
                 audioTrack.stop()
