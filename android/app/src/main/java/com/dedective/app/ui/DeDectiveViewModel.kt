@@ -143,6 +143,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     private var playbackJob: Job? = null
     private var audioJob: Job? = null
     private var sdrJob: Job? = null
+    private var sdrCleanupJob: Job? = null
     private var recoveryJob: Job? = null
     private var pcapWriter: DectPcapWriter? = null
     private var auditWriter: AuditLogWriter? = null
@@ -156,6 +157,30 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     companion object {
         private const val FOLLOW_TIMEOUT_MS = 3_000L
         private const val FOLLOW_COOLDOWN_MS = 2_000L
+
+        internal fun buildHoppingSpectrumRow(
+            band: DectBand,
+            chPowers: FloatArray,
+            noiseFloor: Float
+        ): FloatArray {
+            val bins = DectConstants.FFT_PLOT_BINS
+            val row = FloatArray(bins) { noiseFloor.coerceIn(-120f, -20f) - 4f }
+            val center = band.centerFreqHz().toDouble()
+            val bw = DectConstants.WIDEBAND_SAMPLE_RATE.toDouble()
+            val channels = band.channels()
+            for (i in channels.indices) {
+                if (i >= chPowers.size) break
+                val norm = 0.5 + (channels[i].freqHz.toDouble() - center) / bw
+                val bin = kotlin.math.round(norm * bins).toInt().coerceIn(0, bins - 1)
+                val v = chPowers[i]
+                row[bin] = maxOf(row[bin], v)
+                if (bin > 0) row[bin - 1] = maxOf(row[bin - 1], v - 5f)
+                if (bin + 1 < bins) row[bin + 1] = maxOf(row[bin + 1], v - 5f)
+                if (bin > 1) row[bin - 2] = maxOf(row[bin - 2], v - 11f)
+                if (bin + 2 < bins) row[bin + 2] = maxOf(row[bin + 2], v - 11f)
+            }
+            return row
+        }
 
         internal fun pickFollowChannel(
             snapshot: WidebandSnapshot,
@@ -283,8 +308,15 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         if (_uiState.value.mode != CaptureMode.IDLE) {
             viewModelScope.launch(Dispatchers.IO) {
                 hackRf.setLnaGain(clamped)
-                rtlUsb.setGainTenthsDb(clamped * 10)
-                rtlTcp.setGainTenthsDb(clamped * 10)
+                if (clamped <= 0) {
+                    rtlUsb.setGainMode(false)
+                    rtlTcp.setGainMode(false)
+                } else {
+                    rtlUsb.setGainMode(true)
+                    rtlUsb.setGainTenthsDb(clamped * 10)
+                    rtlTcp.setGainMode(true)
+                    rtlTcp.setGainTenthsDb(clamped * 10)
+                }
                 pluto.setManualGain(clamped)
             }
         }
@@ -482,8 +514,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         stopCapture()
         acquireWakeLock()
         val sdrs = UsbSdrDetector.scanConnectedSdrs(getApplication())
-        val diagnostics = UsbSdrDetector.inspectConnectedSdrs(getApplication())
-        _uiState.update { it.copy(connectedSdrs = sdrs, usbDiagnostics = diagnostics) }
+        _uiState.update { it.copy(connectedSdrs = sdrs) }
 
         val hackRfConnected = sdrs.any { it.sourceType == SourceType.HACKRF }
         val rtlUsbConnected = sdrs.any { it.sourceType == SourceType.RTL_SDR }
@@ -614,7 +645,9 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
 
+        val pendingCleanup = sdrCleanupJob
         sdrJob = viewModelScope.launch {
+            pendingCleanup?.join()
             val opened = withContext(Dispatchers.IO) { rtlUsb.openFirstRtlSdr() }
             if (!opened) {
                 _uiState.update {
@@ -648,6 +681,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
                 val chPowers = FloatArray(bandChannels.size) { -100f }
                 val chActive = BooleanArray(bandChannels.size) { false }
+                var wfRows = emptyList<FloatArray>()
                 var currentIdx = 0
                 var hopStartMs = System.currentTimeMillis()
 
@@ -671,10 +705,14 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                                 active = chActive[idx]
                             )
                         }
+                        val specRow = buildHoppingSpectrumRow(band, chPowers, noiseFloor)
+                        wfRows = (listOf(specRow) + wfRows).take(64)
                         val snap = WidebandSnapshot(
                             ready = true,
                             bufferedSamples = n / 2,
                             noiseFloorDb = noiseFloor,
+                            fftDb = specRow,
+                            waterfallRows = wfRows,
                             channels = views,
                             sourceLabel = "RTL2832U ($tunerInfo, USB)"
                         )
@@ -771,6 +809,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
             val chPowers = FloatArray(bandChannels.size) { -100f }
             val chActive = BooleanArray(bandChannels.size) { false }
+            var wfRows = emptyList<FloatArray>()
             var currentIdx = 0
             var hopStartMs = System.currentTimeMillis()
             var autoTuneTarget: Int? = null
@@ -795,10 +834,14 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                             active = chActive[idx]
                         )
                     }
+                    val specRow = buildHoppingSpectrumRow(band, chPowers, noiseFloor)
+                    wfRows = (listOf(specRow) + wfRows).take(64)
                     val snap = WidebandSnapshot(
                         ready = true,
                         bufferedSamples = n / 2,
                         noiseFloorDb = noiseFloor,
+                        fftDb = specRow,
+                        waterfallRows = wfRows,
                         channels = views,
                         sourceLabel = "RTL2832U ($tunerInfo)"
                     )
@@ -885,6 +928,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
             val chPowers = FloatArray(bandChannels.size) { -100f }
             val chActive = BooleanArray(bandChannels.size) { false }
+            var wfRows = emptyList<FloatArray>()
             var currentIdx = 0
             var hopStartMs = System.currentTimeMillis()
             var autoTuneTarget: Int? = null
@@ -909,10 +953,14 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                             active = chActive[idx]
                         )
                     }
+                    val specRow = buildHoppingSpectrumRow(band, chPowers, noiseFloor)
+                    wfRows = (listOf(specRow) + wfRows).take(64)
                     val snap = WidebandSnapshot(
                         ready = true,
                         bufferedSamples = n / 2,
                         noiseFloorDb = noiseFloor,
+                        fftDb = specRow,
+                        waterfallRows = wfRows,
                         channels = views,
                         sourceLabel = "PlutoSDR ($host)"
                     )
@@ -963,6 +1011,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         playbackJob = null
         val prevJob = sdrJob
         sdrJob = null
+        val prevCleanup = sdrCleanupJob
         hackRf.stop()
         hackRf.close()
         rtlUsb.stop()
@@ -971,7 +1020,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         pluto.stop()
         pluto.close()
         prevJob?.cancel()
-        viewModelScope.launch(Dispatchers.IO) {
+        sdrCleanupJob = viewModelScope.launch(Dispatchers.IO) {
+            prevCleanup?.join()
             prevJob?.join()
             rtlUsb.close()
         }
@@ -994,6 +1044,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
         val prevJob = sdrJob
         sdrJob = null
+        val pendingCleanup = sdrCleanupJob
         hackRf.stop()
         hackRf.close()
         rtlUsb.stop()
@@ -1179,6 +1230,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         sdrJob = viewModelScope.launch {
+            pendingCleanup?.join()
             prevJob?.join()
             if (usePluto) {
                 val host = state.plutoHost.ifBlank { PlutoIioSource.DEFAULT_HOST }
@@ -1403,6 +1455,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         activeReceiver = null
         val prevJob = sdrJob
         sdrJob = null
+        val prevCleanup = sdrCleanupJob
         hackRf.stop()
         hackRf.close()
         rtlUsb.stop()
@@ -1411,7 +1464,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         pluto.stop()
         pluto.close()
         prevJob?.cancel()
-        viewModelScope.launch(Dispatchers.IO) {
+        sdrCleanupJob = viewModelScope.launch(Dispatchers.IO) {
+            prevCleanup?.join()
             prevJob?.join()
             rtlUsb.close()
         }
