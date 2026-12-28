@@ -109,7 +109,7 @@ class PlutoIioSource {
     @Synchronized
     private fun writeChannelAttr(device: String, isOutput: Boolean, channel: String, attr: String, value: String): Boolean {
         val out = output ?: return false
-        val bis = input ?: return null != null
+        val bis = input ?: return false
         return try {
             val dir = if (isOutput) "OUTPUT" else "INPUT"
             val valBytes = value.toByteArray(Charsets.US_ASCII)

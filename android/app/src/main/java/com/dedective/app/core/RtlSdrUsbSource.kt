@@ -13,6 +13,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * `libdedective_native.so`. No external driver app or rtl_tcp required.
  */
 class RtlSdrUsbSource(private val context: Context) {
+    private val ioLock = Any()
+
     @Volatile
     private var connection: UsbDeviceConnection? = null
     @Volatile
@@ -78,61 +80,81 @@ class RtlSdrUsbSource(private val context: Context) {
             lastError = "Invalid USB file descriptor for RTL2832U."
             return false
         }
-        val handle = nativeOpenFd(fd)
-        if (handle == 0L) {
-            conn.close()
-            lastError = "librtlsdr failed to initialize RTL2832U (fd=$fd)."
-            return false
+        synchronized(ioLock) {
+            val handle = nativeOpenFd(fd)
+            if (handle == 0L) {
+                conn.close()
+                lastError = "librtlsdr failed to initialize RTL2832U (fd=$fd)."
+                return false
+            }
+            connection = conn
+            nativeHandle = handle
+            tunerType = nativeGetTunerType(handle)
         }
-        connection = conn
-        nativeHandle = handle
-        tunerType = nativeGetTunerType(handle)
         return true
     }
 
-    fun setSampleRate(sampleRateHz: Long): Boolean {
+    fun setSampleRate(sampleRateHz: Long): Boolean = synchronized(ioLock) {
         val h = nativeHandle
         if (h == 0L) return false
-        return nativeSetSampleRate(h, sampleRateHz.toInt()) == 0
+        nativeSetSampleRate(h, sampleRateHz.toInt()) == 0
     }
 
-    fun setFrequency(freqHz: Long): Boolean {
+    fun setFrequency(freqHz: Long): Boolean = synchronized(ioLock) {
         val h = nativeHandle
         if (h == 0L) return false
-        return nativeSetFrequency(h, freqHz.toInt()) == 0
+        val ok = nativeSetFrequency(h, freqHz.toInt()) == 0
+        if (ok) {
+            nativeResetBuffer(h)
+        }
+        ok
     }
 
-    fun setGainMode(manual: Boolean): Boolean {
+    fun setGainMode(manual: Boolean): Boolean = synchronized(ioLock) {
         val h = nativeHandle
         if (h == 0L) return false
-        return nativeSetGainMode(h, manual) == 0
+        nativeSetGainMode(h, manual) == 0
     }
 
-    fun setGainTenthsDb(gainTenthsDb: Int): Boolean {
+    fun setGainTenthsDb(gainTenthsDb: Int): Boolean = synchronized(ioLock) {
         val h = nativeHandle
         if (h == 0L) return false
-        return nativeSetGain(h, gainTenthsDb.coerceIn(0, 496)) == 0
+        nativeSetGain(h, gainTenthsDb.coerceIn(0, 496)) == 0
     }
 
     suspend fun streamReceiveLoop(
         bufferSizeBytes: Int = 32_768,
         onSamples: (ByteArray, Int) -> Unit
     ) = withContext(Dispatchers.IO) {
-        val h = nativeHandle
+        val h = synchronized(ioLock) {
+            val cur = nativeHandle
+            if (cur != 0L) nativeResetBuffer(cur)
+            cur
+        }
         if (h == 0L) return@withContext
-        nativeResetBuffer(h)
         streaming.set(true)
         val buf = ByteArray(bufferSizeBytes)
         var consecutiveErrors = 0
         try {
-            while (streaming.get() && nativeHandle == h) {
-                val n = nativeReadSync(h, buf, buf.size)
+            while (streaming.get()) {
+                val n = synchronized(ioLock) {
+                    if (!streaming.get() || nativeHandle != h) {
+                        return@synchronized Int.MIN_VALUE
+                    }
+                    nativeReadSync(h, buf, buf.size)
+                }
+                if (n == Int.MIN_VALUE) break
                 if (n > 0) {
                     consecutiveErrors = 0
                     onSamples(buf, n)
                 } else {
                     consecutiveErrors++
-                    if (consecutiveErrors >= 5) {
+                    synchronized(ioLock) {
+                        if (streaming.get() && nativeHandle == h) {
+                            nativeResetBuffer(h)
+                        }
+                    }
+                    if (n == -4 || consecutiveErrors >= 20) { // -4 = LIBUSB_ERROR_NO_DEVICE
                         lastError = "RTL2832U USB read failed ($n)"
                         break
                     }
@@ -149,15 +171,17 @@ class RtlSdrUsbSource(private val context: Context) {
 
     fun close() {
         streaming.set(false)
-        val h = nativeHandle
-        nativeHandle = 0L
-        if (h != 0L) {
-            runCatching { nativeClose(h) }
-        }
-        val conn = connection
-        connection = null
-        if (conn != null) {
-            runCatching { conn.close() }
+        synchronized(ioLock) {
+            val h = nativeHandle
+            nativeHandle = 0L
+            if (h != 0L) {
+                runCatching { nativeClose(h) }
+            }
+            val conn = connection
+            connection = null
+            if (conn != null) {
+                runCatching { conn.close() }
+            }
         }
     }
 

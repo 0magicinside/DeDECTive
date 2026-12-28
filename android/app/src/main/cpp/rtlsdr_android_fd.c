@@ -143,3 +143,39 @@ err:
     }
     return r;
 }
+
+int rtlsdr_read_sync_timeout(rtlsdr_dev_t *dev, void *buf, int len, int *n_read, unsigned int timeout_ms)
+{
+    if (!dev || !dev->devh)
+        return -1;
+    int transferred = 0;
+    int rc = libusb_bulk_transfer(dev->devh, 0x81, (unsigned char *)buf, len, &transferred, timeout_ms);
+    if (n_read)
+        *n_read = transferred;
+    return rc;
+}
+
+int rtlsdr_set_nearest_gain(rtlsdr_dev_t *dev, int target_tenths_db)
+{
+    if (!dev)
+        return -1;
+    int count = rtlsdr_get_tuner_gains(dev, NULL);
+    if (count <= 0 || count > 64)
+        return rtlsdr_set_tuner_gain(dev, target_tenths_db);
+
+    int gains[64];
+    count = rtlsdr_get_tuner_gains(dev, gains);
+    if (count <= 0)
+        return rtlsdr_set_tuner_gain(dev, target_tenths_db);
+
+    int best = gains[0];
+    int best_diff = abs(gains[0] - target_tenths_db);
+    for (int i = 1; i < count; i++) {
+        int d = abs(gains[i] - target_tenths_db);
+        if (d < best_diff) {
+            best_diff = d;
+            best = gains[i];
+        }
+    }
+    return rtlsdr_set_tuner_gain(dev, best);
+}
