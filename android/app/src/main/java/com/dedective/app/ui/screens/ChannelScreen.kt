@@ -1,6 +1,7 @@
 package com.dedective.app.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -31,6 +32,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -43,6 +45,10 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -53,11 +59,15 @@ import androidx.compose.ui.unit.dp
 import com.dedective.app.R
 import com.dedective.app.core.AuditLogEntry
 import com.dedective.app.core.AuditSeverity
+import com.dedective.app.core.DecodedFrameEntry
 import com.dedective.app.core.DectConstants
+import com.dedective.app.core.FindingSeverity
+import com.dedective.app.core.FrameCategory
 import com.dedective.app.core.PartInfo
 import com.dedective.app.core.PartType
 import com.dedective.app.core.PcapAuditSummary
 import com.dedective.app.core.PcapDectPacket
+import com.dedective.app.core.SecurityFinding
 import com.dedective.app.ui.DeDectiveUiState
 import com.dedective.app.ui.theme.JetBrainsMonoFontFamily
 import com.dedective.app.ui.theme.RfColors
@@ -77,6 +87,11 @@ fun ChannelScreen(
     onPlayPcapAudio: () -> Unit,
     onStopPcapAudio: () -> Unit,
     onFollowCallChange: (Boolean) -> Unit,
+    onClearFrames: () -> Unit,
+    onCopyFrameSummary: () -> Unit,
+    onToggleFindingVerified: (String) -> Unit,
+    onCopyFindingsJson: () -> Unit,
+    onCopyFindingsMarkdown: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val channels = state.activeBand.channels()
@@ -140,6 +155,21 @@ fun ChannelScreen(
                         items(summary.packets.take(60), key = { it.index }) { pkt ->
                             PcapPacketCard(pkt)
                         }
+                    }
+                    item {
+                        LiveFrameInspectorCard(
+                            frames = state.decodedFrames,
+                            onClearFrames = onClearFrames,
+                            onCopySummary = onCopyFrameSummary
+                        )
+                    }
+                    item {
+                        SecurityFindingsCard(
+                            findings = state.findings,
+                            onToggleVerified = onToggleFindingVerified,
+                            onCopyJson = onCopyFindingsJson,
+                            onCopyMarkdown = onCopyFindingsMarkdown
+                        )
                     }
                     item {
                         AuditHeaderRow(state.auditEntries.size)
@@ -222,6 +252,21 @@ fun ChannelScreen(
                     }
                 }
 
+                item {
+                    LiveFrameInspectorCard(
+                        frames = state.decodedFrames,
+                        onClearFrames = onClearFrames,
+                        onCopySummary = onCopyFrameSummary
+                    )
+                }
+                item {
+                    SecurityFindingsCard(
+                        findings = state.findings,
+                        onToggleVerified = onToggleFindingVerified,
+                        onCopyJson = onCopyFindingsJson,
+                        onCopyMarkdown = onCopyFindingsMarkdown
+                    )
+                }
                 item { AuditHeaderRow(state.auditEntries.size) }
 
                 if (state.auditEntries.isEmpty()) {
@@ -666,6 +711,258 @@ private fun AuditEntryRow(entry: AuditLogEntry) {
         ) {
             Text(timeText, style = MaterialTheme.typography.labelSmall, color = RfColors.SubtleText)
             Text(entry.message, style = MaterialTheme.typography.labelSmall, color = color, modifier = Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun LiveFrameInspectorCard(
+    frames: List<DecodedFrameEntry>,
+    onClearFrames: () -> Unit,
+    onCopySummary: () -> Unit
+) {
+    var selectedFilter by remember { mutableStateOf<FrameCategory?>(null) }
+    var selectedFrameId by remember { mutableStateOf<Long?>(null) }
+
+    val filtered = remember(frames, selectedFilter) {
+        if (selectedFilter == null) frames else frames.filter { it.category == selectedFilter }
+    }
+    val inspected = remember(filtered, selectedFrameId) {
+        filtered.firstOrNull { it.id == selectedFrameId } ?: filtered.firstOrNull()
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = RfColors.PanelBg),
+        border = BorderStroke(1.dp, RfColors.GridLine),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Live Frame Inspector", style = MaterialTheme.typography.titleSmall, color = RfColors.PrimaryText)
+                Text("${filtered.size} shown", style = MaterialTheme.typography.labelSmall, color = RfColors.MutedText)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(
+                    selected = selectedFilter == null,
+                    onClick = { selectedFilter = null },
+                    label = { Text("All (${frames.size})", style = MaterialTheme.typography.labelSmall) }
+                )
+                FilterChip(
+                    selected = selectedFilter == FrameCategory.VOICE,
+                    onClick = { selectedFilter = FrameCategory.VOICE },
+                    label = { Text("Voice", style = MaterialTheme.typography.labelSmall) }
+                )
+                FilterChip(
+                    selected = selectedFilter == FrameCategory.MAC,
+                    onClick = { selectedFilter = FrameCategory.MAC },
+                    label = { Text("MAC", style = MaterialTheme.typography.labelSmall) }
+                )
+            }
+
+            if (filtered.isEmpty()) {
+                Text(
+                    "No live frames captured yet. Tune an active DECT channel to inspect A/B fields.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = RfColors.SubtleText
+                )
+            } else {
+                filtered.take(6).forEach { f ->
+                    val isSel = inspected?.id == f.id
+                    val timeStr = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date(f.timestampMs))
+                    Surface(
+                        color = if (isSel) RfColors.CardElevated else RfColors.CardBg,
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, if (isSel) RfColors.Cyan else RfColors.GridLine),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { selectedFrameId = f.id }
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    f.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (f.category == FrameCategory.VOICE) RfColors.SignalGreen else RfColors.Cyan,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(timeStr, style = MaterialTheme.typography.labelSmall, color = RfColors.SubtleText)
+                            }
+                            Text(f.detail, style = MaterialTheme.typography.labelSmall, color = RfColors.MutedText)
+                        }
+                    }
+                }
+
+                if (inspected != null) {
+                    Surface(
+                        color = RfColors.CanvasBg,
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, RfColors.Border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "Slot %02d • Ch %d • %s".format(
+                                    inspected.slot,
+                                    inspected.channel,
+                                    if (inspected.cipherActive) "Encrypted" else "Unencrypted"
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RfColors.Cyan
+                            )
+                            Text(
+                                "A: ${inspected.aFieldHex}\nB: ${inspected.bFieldHex}",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                color = RfColors.PrimaryText
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onClearFrames,
+                    enabled = frames.isNotEmpty(),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Clear Buffer", style = MaterialTheme.typography.labelSmall)
+                }
+                OutlinedButton(
+                    onClick = onCopySummary,
+                    enabled = frames.isNotEmpty(),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Copy Summary", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecurityFindingsCard(
+    findings: List<SecurityFinding>,
+    onToggleVerified: (String) -> Unit,
+    onCopyJson: () -> Unit,
+    onCopyMarkdown: () -> Unit
+) {
+    val critCount = findings.count { it.severity == FindingSeverity.CRITICAL }
+    val highCount = findings.count { it.severity == FindingSeverity.HIGH }
+    val verCount = findings.count { it.verified }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = RfColors.PanelBg),
+        border = BorderStroke(1.dp, RfColors.GridLine),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Findings Report", style = MaterialTheme.typography.titleSmall, color = RfColors.PrimaryText)
+                Text(
+                    "CRIT $critCount • HIGH $highCount • VER $verCount",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (critCount > 0) RfColors.VoiceRed else RfColors.MutedText
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onCopyJson,
+                    enabled = findings.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = RfColors.SlateBlue),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Copy JSON", style = MaterialTheme.typography.labelSmall)
+                }
+                OutlinedButton(
+                    onClick = onCopyMarkdown,
+                    enabled = findings.isNotEmpty(),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Copy Markdown", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+
+            if (findings.isEmpty()) {
+                Text(
+                    "No security findings triggered yet (cleartext voice, legacy DSC1, late encryption, or IV reuse will appear here automatically).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = RfColors.SubtleText
+                )
+            } else {
+                findings.forEach { f ->
+                    val badgeColor = when (f.severity) {
+                        FindingSeverity.CRITICAL -> RfColors.VoiceRed
+                        FindingSeverity.HIGH -> RfColors.WarnOrange
+                        FindingSeverity.MEDIUM -> RfColors.Amber
+                    }
+                    Surface(
+                        color = RfColors.CardBg,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, if (f.verified) RfColors.SignalGreen else RfColors.GridLine),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    f.title,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = RfColors.PrimaryText,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    f.severity.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = badgeColor,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Text(f.target, style = MaterialTheme.typography.labelSmall, color = RfColors.Cyan)
+                            Text(f.description, style = MaterialTheme.typography.bodySmall, color = RfColors.MutedText)
+                            Text(
+                                "Remediation: ${f.remediation}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RfColors.PrimaryText
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (f.verified) "Status: Verified" else "Status: Open",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (f.verified) RfColors.SignalGreen else RfColors.WarnOrange
+                                )
+                                TextButton(onClick = { onToggleVerified(f.id) }) {
+                                    Text(if (f.verified) "Unmark" else "Mark Verified")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

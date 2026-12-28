@@ -76,6 +76,7 @@ fun SettingsScreen(
     onVgaChange: (Int) -> Unit,
     onAmpChange: (Boolean) -> Unit,
     onDcBlockChange: (Boolean) -> Unit,
+    onWakeLockChange: (Boolean) -> Unit,
     onDscKeyHexChange: (String) -> Unit,
     onDscKeyDckChange: (Boolean) -> Unit,
     onApplyKey: () -> Unit,
@@ -386,6 +387,25 @@ fun SettingsScreen(
                             onCheckedChange = onDcBlockChange,
                             colors = SwitchDefaults.colors(checkedThumbColor = RfColors.Cyan),
                             modifier = Modifier.testTag("dc_correction_switch")
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Background WakeLock", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Prevent Android Doze RF drops while scanning",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RfColors.MutedText
+                            )
+                        }
+                        Switch(
+                            checked = state.wakeLockEnabled,
+                            onCheckedChange = onWakeLockChange,
+                            colors = SwitchDefaults.colors(checkedThumbColor = RfColors.SignalGreen)
                         )
                     }
                 }

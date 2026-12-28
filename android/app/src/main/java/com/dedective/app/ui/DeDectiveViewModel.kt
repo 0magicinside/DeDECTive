@@ -1,7 +1,9 @@
 package com.dedective.app.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -10,6 +12,7 @@ import com.dedective.app.core.AuditLogWriter
 import com.dedective.app.core.AuditSeverity
 import com.dedective.app.core.BFieldFormat
 import com.dedective.app.core.CaptureMode
+import com.dedective.app.core.DecodedFrameEntry
 import com.dedective.app.core.DectAudioTrack
 import com.dedective.app.core.DectBand
 import com.dedective.app.core.DectConstants
@@ -18,6 +21,8 @@ import com.dedective.app.core.DectPacketReceiver
 import com.dedective.app.core.DectPcapReader
 import com.dedective.app.core.DectPcapWriter
 import com.dedective.app.core.DetectedUsbSdr
+import com.dedective.app.core.FindingSeverity
+import com.dedective.app.core.FrameCategory
 import com.dedective.app.core.G721Decoder
 import com.dedective.app.core.HackRfUsbSource
 import com.dedective.app.core.IqSampleFormat
@@ -28,6 +33,7 @@ import com.dedective.app.core.PcapAuditSummary
 import com.dedective.app.core.PlutoIioSource
 import com.dedective.app.core.RtlSdrUsbSource
 import com.dedective.app.core.RtlTcpSource
+import com.dedective.app.core.SecurityFinding
 import com.dedective.app.core.SourceType
 import com.dedective.app.core.UsbDeviceDiagnostic
 import com.dedective.app.core.UsbSdrDetector
@@ -116,7 +122,10 @@ data class DeDectiveUiState(
     val rtlTcpHost: String = "127.0.0.1",
     val rtlTcpPort: String = "1234",
     val plutoHost: String = PlutoIioSource.DEFAULT_HOST,
-    val plutoPort: String = PlutoIioSource.DEFAULT_PORT.toString()
+    val plutoPort: String = PlutoIioSource.DEFAULT_PORT.toString(),
+    val wakeLockEnabled: Boolean = true,
+    val decodedFrames: List<DecodedFrameEntry> = emptyList(),
+    val findings: List<SecurityFinding> = emptyList()
 )
 
 class DeDectiveViewModel(application: Application) : AndroidViewModel(application) {
@@ -129,6 +138,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     private val rtlTcp = RtlTcpSource()
     private val pluto = PlutoIioSource()
     private val audioTrack = DectAudioTrack()
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var frameSeq: Long = 0L
     private var playbackJob: Job? = null
     private var audioJob: Job? = null
     private var sdrJob: Job? = null
@@ -298,6 +309,159 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(dcBlockEnabled = enabled) }
     }
 
+    fun setWakeLockEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(wakeLockEnabled = enabled) }
+        if (enabled && _uiState.value.mode != CaptureMode.IDLE) {
+            acquireWakeLock()
+        } else if (!enabled) {
+            releaseWakeLock()
+        }
+    }
+
+    private fun acquireWakeLock() {
+        if (!_uiState.value.wakeLockEnabled) return
+        runCatching {
+            val pm = getApplication<Application>().getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val wl = wakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DeDECTive:SdrCapture").also {
+                it.setReferenceCounted(false)
+                wakeLock = it
+            }
+            if (!wl.isHeld) {
+                wl.acquire(60L * 60L * 1000L) // 60-minute safety timeout
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            val wl = wakeLock
+            if (wl != null && wl.isHeld) {
+                wl.release()
+            }
+        }
+    }
+
+    fun clearDecodedFrames() {
+        _uiState.update { it.copy(decodedFrames = emptyList()) }
+    }
+
+    fun formatFramesSummary(): String {
+        val frames = _uiState.value.decodedFrames
+        if (frames.isEmpty()) return "No decoded DECT frames captured yet."
+        return frames.joinToString("\n") { f ->
+            "[Ch ${f.channel} Slot ${f.slot}] ${f.label} (${if (f.cipherActive) "ENC" else "CLEAR"}) | A:${f.aFieldHex} | B:${f.bFieldHex}"
+        }
+    }
+
+    fun toggleFindingVerified(id: String) {
+        _uiState.update { st ->
+            st.copy(
+                findings = st.findings.map { f ->
+                    if (f.id == id) f.copy(verified = !f.verified) else f
+                }
+            )
+        }
+    }
+
+    fun exportFindingsJson(): String {
+        val list = _uiState.value.findings
+        val sb = StringBuilder()
+        sb.append("{\n  \"tool\": \"DeDECTive\",\n  \"band\": \"${_uiState.value.activeBand.displayName}\",\n  \"findings\": [\n")
+        list.forEachIndexed { idx, f ->
+            fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+            sb.append("    {\n")
+            sb.append("      \"id\": \"${esc(f.id)}\",\n")
+            sb.append("      \"severity\": \"${f.severity.label}\",\n")
+            sb.append("      \"title\": \"${esc(f.title)}\",\n")
+            sb.append("      \"target\": \"${esc(f.target)}\",\n")
+            sb.append("      \"description\": \"${esc(f.description)}\",\n")
+            sb.append("      \"remediation\": \"${esc(f.remediation)}\",\n")
+            sb.append("      \"verified\": ${f.verified}\n")
+            sb.append("    }${if (idx + 1 < list.size) "," else ""}\n")
+        }
+        sb.append("  ]\n}")
+        return sb.toString()
+    }
+
+    fun exportFindingsMarkdown(): String {
+        val list = _uiState.value.findings
+        val sb = StringBuilder()
+        sb.append("# DeDECTive Security Findings Report\n\n")
+        sb.append("- **Band**: ${_uiState.value.activeBand.displayName}\n")
+        sb.append("- **Total Findings**: ${list.size} (Critical: ${list.count { it.severity == FindingSeverity.CRITICAL }}, High: ${list.count { it.severity == FindingSeverity.HIGH }}, Verified: ${list.count { it.verified }})\n\n")
+        if (list.isEmpty()) {
+            sb.append("_No security findings recorded yet._\n")
+            return sb.toString()
+        }
+        for (f in list) {
+            sb.append("## [${f.severity.label}] ${f.title}\n")
+            sb.append("- **Target**: `${f.target}`\n")
+            sb.append("- **Status**: ${if (f.verified) "Verified" else "Open"}\n")
+            sb.append("- **Details**: ${f.description}\n")
+            sb.append("- **Remediation**: ${f.remediation}\n\n")
+        }
+        return sb.toString()
+    }
+
+    private fun upsertFinding(finding: SecurityFinding) {
+        _uiState.update { st ->
+            if (st.findings.any { it.id == finding.id }) st
+            else st.copy(findings = (listOf(finding) + st.findings).take(50))
+        }
+    }
+
+    private fun inspectPartForFindings(part: PartInfo, channelNumber: Int) {
+        val target = "${part.type.label} ${part.partIdHex} (Ch $channelNumber, Slot ${part.slot})"
+        if (part.voicePresent && !part.cipherActive) {
+            upsertFinding(
+                SecurityFinding(
+                    id = "unenc_voice_${part.partIdHex}_ch$channelNumber",
+                    severity = FindingSeverity.CRITICAL,
+                    title = "Unencrypted Voice Bearer",
+                    target = target,
+                    description = "Ch $channelNumber operates without DECT encryption, exposing voice payload in cleartext.",
+                    remediation = "Enable DSC2 AES-128 ciphering and require Early Encryption before call setup."
+                )
+            )
+        }
+        if (part.cipherActive && !part.dsc2Supported && part.dscSupported) {
+            upsertFinding(
+                SecurityFinding(
+                    id = "legacy_dsc1_${part.partIdHex}",
+                    severity = FindingSeverity.HIGH,
+                    title = "Legacy 64-bit DSC1 Stream Cipher",
+                    target = target,
+                    description = "Device uses deprecated 64-bit DSC1 encryption without DSC2 AES-128 capability.",
+                    remediation = "Upgrade base/handset firmware and enforce DSC2 (AES-128) + DSAA2."
+                )
+            )
+        }
+        if (part.lateEncryption) {
+            upsertFinding(
+                SecurityFinding(
+                    id = "late_enc_${part.partIdHex}",
+                    severity = FindingSeverity.HIGH,
+                    title = "Late Encryption Activation",
+                    target = target,
+                    description = "Voice/signaling bearer began unencrypted before MAC cipher activation.",
+                    remediation = "Enable Early Encryption so CC-SETUP and initial voice frames are ciphered."
+                )
+            )
+        }
+        if (part.ivReuseCount > 0) {
+            upsertFinding(
+                SecurityFinding(
+                    id = "iv_reuse_${part.partIdHex}",
+                    severity = FindingSeverity.CRITICAL,
+                    title = "DSC Keystream / IV Reuse Detected",
+                    target = target,
+                    description = "Observed ${part.ivReuseCount} repeated IV/multiframe keystream event(s), weakening stream cipher confidentiality.",
+                    remediation = "Enable periodic re-keying and migrate to DSC2 AES-128."
+                )
+            )
+        }
+    }
+
     fun setFftRange(minDb: Float, maxDb: Float) {
         val safeMin = minDb.coerceIn(-140f, 35f)
         val safeMax = maxDb.coerceIn(safeMin + 5f, 40f)
@@ -316,6 +480,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun startWidebandScan() {
         stopCapture()
+        acquireWakeLock()
         val sdrs = UsbSdrDetector.scanConnectedSdrs(getApplication())
         val diagnostics = UsbSdrDetector.inspectConnectedSdrs(getApplication())
         _uiState.update { it.copy(connectedSdrs = sdrs, usbDiagnostics = diagnostics) }
@@ -811,6 +976,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             rtlUsb.close()
         }
         stopPcapAudio()
+        releaseWakeLock()
         _uiState.update {
             it.copy(
                 mode = CaptureMode.IDLE,
@@ -836,6 +1002,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         pluto.stop()
         pluto.close()
         prevJob?.cancel()
+        acquireWakeLock()
 
         val sdrs = UsbSdrDetector.scanConnectedSdrs(getApplication())
         val hasHackRf = sdrs.any { it.sourceType == SourceType.HACKRF }
@@ -933,13 +1100,34 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 }
 
                 if (livePktCount % 10L == 0L || livePktCount <= 5L) {
+                    inspectPartForFindings(pkt.partSnapshot, ch.number)
+                    val aHex = pkt.afield.joinToString(" ") { "%02X".format(it) }
+                    val bHex = pkt.bfieldForPcap.take(12).joinToString(" ") { "%02X".format(it) }
+                    val isVoice = pkt.pcm80 != null || pkt.partSnapshot.voicePresent
+                    val frameEntry = DecodedFrameEntry(
+                        id = ++frameSeq,
+                        timestampMs = System.currentTimeMillis(),
+                        category = if (isVoice) FrameCategory.VOICE else FrameCategory.MAC,
+                        label = if (isVoice) {
+                            if (state.d80Enabled) "B-FIELD G.722" else "B-FIELD G.721"
+                        } else {
+                            if (pkt.isPp) "PP A-FIELD" else "RFP A-FIELD"
+                        },
+                        detail = "${pkt.partSnapshot.type.label} ${pkt.partSnapshot.partIdHex} • Slot ${pkt.slot} • ${if (pkt.partSnapshot.cipherActive) "Encrypted" else "Cleartext"}",
+                        channel = ch.number,
+                        slot = pkt.slot,
+                        cipherActive = pkt.partSnapshot.cipherActive,
+                        aFieldHex = aHex,
+                        bFieldHex = bHex
+                    )
                     _uiState.update {
                         it.copy(
                             packetsSeen = livePktCount,
                             parts = liveParts.values.toList(),
                             isAudioPlaying = audioTrack.isRunning(),
                             audioFramesPlayed = liveAudioFrames,
-                            pcapPacketsWritten = pcapWriter?.packetCount ?: it.pcapPacketsWritten
+                            pcapPacketsWritten = pcapWriter?.packetCount ?: it.pcapPacketsWritten,
+                            decodedFrames = (listOf(frameEntry) + it.decodedFrames).take(50)
                         )
                     }
                 }
@@ -1228,6 +1416,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             rtlUsb.close()
         }
         stopPcapAudio()
+        releaseWakeLock()
         _uiState.update {
             it.copy(
                 mode = if (it.isProcessingFile) CaptureMode.WIDEBAND else CaptureMode.IDLE,
@@ -2097,7 +2286,11 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         audioJob?.cancel()
         sdrJob?.cancel()
         hackRf.close()
+        rtlUsb.stop()
+        rtlTcp.close()
+        pluto.close()
         audioTrack.stop()
+        releaseWakeLock()
         pcapWriter?.close()
         auditWriter?.close()
         super.onCleared()

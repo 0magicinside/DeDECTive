@@ -1,6 +1,8 @@
 package com.dedective.app
 
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -327,6 +329,23 @@ private fun DeDectiveApp(
                         onPlayPcapAudio = viewModel::playPcapAudio,
                         onStopPcapAudio = viewModel::stopPcapAudio,
                         onFollowCallChange = viewModel::setFollowCall,
+                        onClearFrames = viewModel::clearDecodedFrames,
+                        onCopyFrameSummary = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("DECT Frames", viewModel.formatFramesSummary()))
+                            Toast.makeText(context, "Frame summary copied", Toast.LENGTH_SHORT).show()
+                        },
+                        onToggleFindingVerified = viewModel::toggleFindingVerified,
+                        onCopyFindingsJson = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("DeDECTive Findings JSON", viewModel.exportFindingsJson()))
+                            Toast.makeText(context, "Findings JSON copied", Toast.LENGTH_SHORT).show()
+                        },
+                        onCopyFindingsMarkdown = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("DeDECTive Findings Markdown", viewModel.exportFindingsMarkdown()))
+                            Toast.makeText(context, "Findings Markdown copied", Toast.LENGTH_SHORT).show()
+                        },
                         modifier = contentModifier
                     )
 
@@ -368,6 +387,7 @@ private fun DeDectiveApp(
                         onVgaChange = viewModel::setVgaGain,
                         onAmpChange = viewModel::setAmpEnabled,
                         onDcBlockChange = viewModel::setDcBlockEnabled,
+                        onWakeLockChange = viewModel::setWakeLockEnabled,
                         onDscKeyHexChange = viewModel::updateDscKeyHex,
                         onDscKeyDckChange = viewModel::updateDscKeyIsDck,
                         onApplyKey = viewModel::applyCipherKey,
