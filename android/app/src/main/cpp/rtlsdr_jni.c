@@ -148,6 +148,36 @@ Java_com_dedective_app_core_RtlSdrUsbSource_nativeReadSync(
 #endif
 }
 
+JNIEXPORT jint JNICALL
+Java_com_dedective_app_core_RtlSdrUsbSource_nativeSetFreqCorrection(
+        JNIEnv *env, jclass clazz, jlong handle, jint ppm) {
+    (void)env;
+    (void)clazz;
+#ifdef HAVE_RTLSDR_ANDROID
+    rtlsdr_dev_t *dev = (rtlsdr_dev_t *)(intptr_t)handle;
+    if (!dev) return -1;
+    return (jint)rtlsdr_set_freq_correction(dev, (int)ppm);
+#else
+    (void)handle; (void)ppm;
+    return -1;
+#endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_dedective_app_core_RtlSdrUsbSource_nativeSetTunerBandwidth(
+        JNIEnv *env, jclass clazz, jlong handle, jint bwHz) {
+    (void)env;
+    (void)clazz;
+#ifdef HAVE_RTLSDR_ANDROID
+    rtlsdr_dev_t *dev = (rtlsdr_dev_t *)(intptr_t)handle;
+    if (!dev) return -1;
+    return (jint)rtlsdr_set_tuner_bandwidth(dev, (uint32_t)bwHz);
+#else
+    (void)handle; (void)bwHz;
+    return -1;
+#endif
+}
+
 JNIEXPORT void JNICALL
 Java_com_dedective_app_core_RtlSdrUsbSource_nativeClose(
         JNIEnv *env, jclass clazz, jlong handle) {

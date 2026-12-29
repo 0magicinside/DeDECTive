@@ -380,6 +380,7 @@ private fun DeDectiveApp(
                         onSourceChange = viewModel::setSourceType,
                         onRtlTcpHostChange = viewModel::setRtlTcpHost,
                         onRtlTcpPortChange = viewModel::setRtlTcpPort,
+                        onRtlPpmChange = viewModel::setRtlPpm,
                         onPlutoHostChange = viewModel::setPlutoHost,
                         onPlutoPortChange = viewModel::setPlutoPort,
                         onIqFormatChange = viewModel::setIqFormat,

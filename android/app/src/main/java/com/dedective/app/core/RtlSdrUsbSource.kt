@@ -122,6 +122,18 @@ class RtlSdrUsbSource(private val context: Context) {
         nativeSetGain(h, gainTenthsDb.coerceIn(0, 496)) == 0
     }
 
+    fun setFreqCorrection(ppm: Int): Boolean = synchronized(ioLock) {
+        val h = nativeHandle
+        if (h == 0L) return false
+        nativeSetFreqCorrection(h, ppm.coerceIn(-200, 200)) == 0
+    }
+
+    fun setTunerBandwidth(bwHz: Long): Boolean = synchronized(ioLock) {
+        val h = nativeHandle
+        if (h == 0L) return false
+        nativeSetTunerBandwidth(h, bwHz.toInt()) == 0
+    }
+
     suspend fun streamReceiveLoop(
         bufferSizeBytes: Int = 32_768,
         onSamples: (ByteArray, Int) -> Unit
@@ -186,6 +198,8 @@ class RtlSdrUsbSource(private val context: Context) {
     }
 
     companion object {
+        const val DECT_TUNER_BW_HZ: Long = 1_800_000L
+
         @JvmStatic external fun nativeIsSupported(): Boolean
         @JvmStatic external fun nativeOpenFd(fd: Int): Long
         @JvmStatic external fun nativeGetTunerType(handle: Long): Int
@@ -193,6 +207,8 @@ class RtlSdrUsbSource(private val context: Context) {
         @JvmStatic external fun nativeSetFrequency(handle: Long, freqHz: Int): Int
         @JvmStatic external fun nativeSetGainMode(handle: Long, manual: Boolean): Int
         @JvmStatic external fun nativeSetGain(handle: Long, gainTenthsDb: Int): Int
+        @JvmStatic external fun nativeSetFreqCorrection(handle: Long, ppm: Int): Int
+        @JvmStatic external fun nativeSetTunerBandwidth(handle: Long, bwHz: Int): Int
         @JvmStatic external fun nativeResetBuffer(handle: Long): Int
         @JvmStatic external fun nativeReadSync(handle: Long, buf: ByteArray, len: Int): Int
         @JvmStatic external fun nativeClose(handle: Long)

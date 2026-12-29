@@ -422,7 +422,7 @@ class DectPacketReceiver(
                             rfpState.cipherAlgo = info.algoId
                             ppState.cipherAlgo = info.algoId
                             if (msgType == 0x4C) {
-                                val nextEnc = info.enabled && defaultKey != null
+                                val nextEnc = info.enabled
                                 rfpState.cipherActive = nextEnc
                                 ppState.cipherActive = nextEnc
                             }

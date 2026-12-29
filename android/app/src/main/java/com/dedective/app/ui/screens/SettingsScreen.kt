@@ -69,6 +69,7 @@ fun SettingsScreen(
     onSourceChange: (SourceType) -> Unit,
     onRtlTcpHostChange: (String) -> Unit,
     onRtlTcpPortChange: (String) -> Unit,
+    onRtlPpmChange: (Int) -> Unit,
     onPlutoHostChange: (String) -> Unit,
     onPlutoPortChange: (String) -> Unit,
     onIqFormatChange: (IqSampleFormat) -> Unit,
@@ -293,6 +294,22 @@ fun SettingsScreen(
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Frequency Correction (PPM)", style = MaterialTheme.typography.labelSmall, color = RfColors.MutedText)
+                            Text("${state.rtlPpm} ppm", style = MaterialTheme.typography.labelSmall, color = RfColors.Cyan)
+                        }
+                        Slider(
+                            value = state.rtlPpm.toFloat(),
+                            onValueChange = { onRtlPpmChange(it.toInt()) },
+                            valueRange = -120f..120f,
+                            steps = 239,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
 
                     if (state.selectedSource == SourceType.PLUTO) {
