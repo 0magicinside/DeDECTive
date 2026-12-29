@@ -94,7 +94,7 @@ object DectPcapReader {
         class MutablePart(
             val rxId: Int,
             val type: PartType,
-            val partIdHex: String,
+            var partIdHex: String,
             var slot: Int
         ) {
             val audit = DectAuditPartState()
