@@ -45,12 +45,13 @@ class DectAudioTrack {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
 
-        audioTrack.setVolume(if (muted) 0f else volume.coerceIn(0f, 1f))
+        audioTrack.setVolume(if (!enabled || muted) 0f else volume.coerceIn(0f, 1f))
         audioTrack.play()
         track = audioTrack
         running.set(true)
     }
 
+    @Synchronized
     fun applyGain(isEnabled: Boolean, isMuted: Boolean, vol: Float) {
         enabled = isEnabled
         muted = isMuted
@@ -60,20 +61,12 @@ class DectAudioTrack {
         }
     }
 
+    @Synchronized
     fun writePcm(samples: ShortArray) {
-        if (!running.get() || !enabled || samples.isEmpty()) return
+        if (!running.get() || !enabled || muted || volume <= 0f || samples.isEmpty()) return
         val t = track ?: return
-        val gain = if (muted) 0f else volume
-        if (gain <= 0f) return
-        val scaled = if (gain >= 0.99f) {
-            samples
-        } else {
-            ShortArray(samples.size) { i ->
-                (samples[i] * gain).toInt().coerceIn(-32768, 32767).toShort()
-            }
-        }
         runCatching {
-            t.write(scaled, 0, scaled.size, AudioTrack.WRITE_BLOCKING)
+            t.write(samples, 0, samples.size, AudioTrack.WRITE_NON_BLOCKING)
         }
     }
 
