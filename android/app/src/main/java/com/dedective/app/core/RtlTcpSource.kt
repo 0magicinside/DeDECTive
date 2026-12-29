@@ -138,11 +138,22 @@ class RtlTcpSource {
         val input = sock.getInputStream()
         streaming.set(true)
         val buf = ByteArray(bufferSizeBytes)
+        var offset = 0
         try {
             while (streaming.get()) {
-                val n = input.read(buf, 0, buf.size)
+                val n = input.read(buf, offset, buf.size - offset)
                 if (n > 0) {
-                    onSamples(buf, n)
+                    val total = offset + n
+                    val evenLen = total and 1.inv()
+                    if (evenLen > 0) {
+                        onSamples(buf, evenLen)
+                    }
+                    if (total > evenLen) {
+                        buf[0] = buf[evenLen]
+                        offset = 1
+                    } else {
+                        offset = 0
+                    }
                 } else if (n < 0) {
                     lastError = "rtl_tcp server closed connection"
                     break
