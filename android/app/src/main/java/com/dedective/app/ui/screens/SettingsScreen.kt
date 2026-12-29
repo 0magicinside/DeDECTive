@@ -133,7 +133,7 @@ fun SettingsScreen(
 
                     if (state.usbDiagnostics.isEmpty()) {
                         Text(
-                            text = "No HackRF, SDRplay, or PlutoSDR detected via USB OTG. Connect hardware or use Load IQ File / Open PCAP on the Scanner tab.",
+                            text = "No HackRF, RTL2832U / E4000, SDRplay, or PlutoSDR detected via USB OTG. Connect hardware or use Load IQ File / Open PCAP on the Scanner tab.",
                             style = MaterialTheme.typography.bodySmall,
                             color = RfColors.MutedText
                         )
@@ -265,10 +265,11 @@ fun SettingsScreen(
                         }
                     }
 
-                    if (state.selectedSource == SourceType.RTL_SDR) {
+                    if (state.selectedSource == SourceType.RTL_SDR ||
+                        (state.selectedSource == SourceType.AUTO && state.connectedSdrs.any { it.sourceType == SourceType.RTL_SDR })) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "RTL2832U / E4000 via rtl_tcp (Android RTL2832U Driver app)",
+                            text = "RTL2832U / E4000 (Integrated USB-OTG driver or rtl_tcp fallback)",
                             style = MaterialTheme.typography.labelSmall,
                             color = RfColors.MutedText
                         )
@@ -369,14 +370,14 @@ fun SettingsScreen(
                         label = "LNA gain",
                         value = state.lnaGain,
                         max = 40,
-                        enabled = !locked,
+                        enabled = true,
                         onChange = onLnaChange
                     )
                     GainSliderRow(
                         label = "VGA gain",
                         value = state.vgaGain,
                         max = 62,
-                        enabled = !locked,
+                        enabled = true,
                         onChange = onVgaChange
                     )
 
@@ -388,7 +389,7 @@ fun SettingsScreen(
                         Text("RF amp", style = MaterialTheme.typography.bodyMedium)
                         Switch(
                             checked = state.ampEnabled,
-                            enabled = !locked,
+                            enabled = true,
                             onCheckedChange = onAmpChange,
                             colors = SwitchDefaults.colors(checkedThumbColor = RfColors.Cyan)
                         )

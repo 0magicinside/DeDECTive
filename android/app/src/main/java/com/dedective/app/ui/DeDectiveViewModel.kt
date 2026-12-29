@@ -16,6 +16,7 @@ import com.dedective.app.core.DecodedFrameEntry
 import com.dedective.app.core.DectAudioTrack
 import com.dedective.app.core.DectBand
 import com.dedective.app.core.DectConstants
+import com.dedective.app.core.DectCrc
 import com.dedective.app.core.DectKeyParser
 import com.dedective.app.core.DectPacketReceiver
 import com.dedective.app.core.DectPcapReader
@@ -167,7 +168,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             noiseFloor: Float
         ): FloatArray {
             val bins = DectConstants.FFT_PLOT_BINS
-            val row = FloatArray(bins) { noiseFloor.coerceIn(-120f, -20f) - 4f }
+            val row = FloatArray(bins) { noiseFloor.coerceIn(-40f, 35f) - 4f }
             val center = band.centerFreqHz().toDouble()
             val bw = DectConstants.WIDEBAND_SAMPLE_RATE.toDouble()
             val channels = band.channels()
@@ -1246,7 +1247,11 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             it.copy(
                 lastError = null,
                 isAudioPlaying = audioTrack.isRunning(),
-                statusMessage = "HackRF live RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (state.d80Enabled) "D80/G.722" else "P32/G.721"})"
+                statusMessage = when {
+                    usePluto -> "Connecting PlutoSDR on Ch ${ch.number} (${ch.formattedMhz} MHz)..."
+                    useRtlTcp -> "Connecting RTL2832U on Ch ${ch.number} (${ch.formattedMhz} MHz)..."
+                    else -> "HackRF live RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (state.d80Enabled) "D80/G.722" else "P32/G.721"})"
+                }
             )
         }
 
@@ -1581,19 +1586,19 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 for (pkt in unencVoice) {
                     if (!isActive) break
-                    val bfield = pkt.bfield.copyOf(40)
+                    val bfield = DectCrc.descrambleBfield(pkt.bfield.copyOf(40), pkt.frameNum)
                     val dec = if (pkt.isPp) ppDec else rfpDec
                     val pcm = dec.decodeBfield(bfield)
                     if (pendingPcm == null) {
                         pendingPcm = pcm
                         pendingIsPp = pkt.isPp
                     } else if (pendingIsPp != pkt.isPp) {
-                        audioTrack.writePcm(G721Decoder.mixPcm(pendingPcm, pcm))
+                        audioTrack.writePcmPaced(G721Decoder.mixPcm(pendingPcm, pcm))
                         framesPlayed++
                         pendingPcm = null
                         pendingIsPp = null
                     } else {
-                        audioTrack.writePcm(pendingPcm)
+                        audioTrack.writePcmPaced(pendingPcm)
                         framesPlayed++
                         pendingPcm = pcm
                     }
@@ -1602,7 +1607,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
                 pendingPcm?.let {
-                    audioTrack.writePcm(it)
+                    audioTrack.writePcmPaced(it)
                     framesPlayed++
                 }
             } finally {
@@ -1845,7 +1850,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun loadPcapFile(uri: Uri) {
         val displayName = resolveDisplayName(uri) ?: "capture.pcap"
-        val explicitDsc2Key = activeKeyBytes?.takeIf { it.size == 16 }
+        val explicitKey = activeKeyBytes?.takeIf { it.size == 8 || it.size == 16 }
         _uiState.update {
             it.copy(
                 lastError = null,
@@ -1857,7 +1862,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 val summary = withContext(Dispatchers.IO) {
                     getApplication<Application>().contentResolver.openInputStream(uri)?.use { stream ->
-                        DectPcapReader.parse(stream, explicitDsc2Key)
+                        DectPcapReader.parse(stream, explicitKey)
                     } ?: error("Unable to open selected PCAP file")
                 }
 

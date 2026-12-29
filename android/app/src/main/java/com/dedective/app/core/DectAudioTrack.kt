@@ -3,7 +3,10 @@ package com.dedective.app.core
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.coroutineContext
 
 /**
  * Android AudioTrack output engine for decoded 8 kHz, 16-bit mono DECT PCM voice.
@@ -62,11 +65,31 @@ class DectAudioTrack {
     }
 
     @Synchronized
-    fun writePcm(samples: ShortArray) {
-        if (!running.get() || !enabled || muted || volume <= 0f || samples.isEmpty()) return
-        val t = track ?: return
-        runCatching {
-            t.write(samples, 0, samples.size, AudioTrack.WRITE_NON_BLOCKING)
+    fun writePcm(samples: ShortArray): Int {
+        if (!running.get() || !enabled || muted || volume <= 0f || samples.isEmpty()) return 0
+        val t = track ?: return 0
+        return runCatching {
+            t.write(samples, 0, samples.size, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
+        }.getOrDefault(0)
+    }
+
+    suspend fun writePcmPaced(samples: ShortArray) {
+        if (samples.isEmpty()) return
+        var offset = 0
+        while (offset < samples.size && running.get() && coroutineContext.isActive) {
+            val written = synchronized(this) {
+                if (!running.get()) return
+                val t = track ?: return
+                runCatching {
+                    t.write(samples, offset, samples.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                }.getOrDefault(-1)
+            }
+            if (written < 0) break
+            if (written == 0) {
+                delay(10L)
+            } else {
+                offset += written
+            }
         }
     }
 

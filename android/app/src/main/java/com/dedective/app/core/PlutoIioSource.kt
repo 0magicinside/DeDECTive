@@ -299,7 +299,8 @@ class PlutoIioSource {
                 sumSq += di * di + dq * dq
             }
             val meanPower = (sumSq / pairs).coerceAtLeast(1e-12)
-            return (10.0 * kotlin.math.log10(meanPower)).toFloat()
+            // Offset time-domain dBFS (+45 dB) to align with WidebandDsp UI range (-13..+40 dB)
+            return (10.0 * kotlin.math.log10(meanPower) + 45.0).toFloat()
         }
     }
 }
