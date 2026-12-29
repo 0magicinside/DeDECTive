@@ -94,7 +94,7 @@ object DectPcapReader {
         class MutablePart(
             val rxId: Int,
             val type: PartType,
-            val partIdHex: String,
+            var partIdHex: String,
             var slot: Int
         ) {
             val audit = DectAuditPartState()
@@ -160,18 +160,22 @@ object DectPcapReader {
 
             val tailHeader = (afield[0].toInt() and 0xE0) ushr 5
             val aFieldBa = (afield[0].toInt() and 0x0E) ushr 1
-            val isQt = (tailHeader == 0x06) // Identities/system info Qt header
-            val isMt = (tailHeader == 0x03) // MAC layer control Mt header
-            val isCt = (tailHeader == 0x00 || tailHeader == 0x01) // C-channel signalling
+            val isMt = (tailHeader == 2) // MAC layer control Mt header
+            val isNt = (tailHeader == 3) // Identities Nt header (RFPI / IPUI)
+            val isQt = (tailHeader == 4) // System info / MFN Qt header
+            val isCt = (tailHeader == 0 || tailHeader == 1) // C-channel signalling
             val hasVoice = (aFieldBa == 0x00 || aFieldBa == 0x01 || aFieldBa == 0x02) && bfield.size >= 40
 
-            val idBytes = afield.copyOfRange(1, 6)
-            val idHex = idBytes.joinToString("") { "%02X".format(it) }
             val type = if (isPp) PartType.PP else PartType.RFP
-            val partKey = "${type.label}:$idHex"
+            val partKey = "${type.label}:S$slot"
             val mp = partsMap.getOrPut(partKey) {
-                MutablePart(partsMap.size, type, idHex, slot)
+                MutablePart(partsMap.size, type, "??????????", slot)
             }
+            if (isNt) {
+                val idBytes = afield.copyOfRange(1, 6)
+                mp.partIdHex = idBytes.joinToString("") { "%02X".format(it) }
+            }
+            val idHex = mp.partIdHex
             mp.slot = slot
             if (rcrcOk) mp.packetsOk++ else mp.packetsBadCrc++
             if (hasVoice) {
@@ -193,24 +197,26 @@ object DectPcapReader {
                 }
             }
 
-            // Passive MT encryption control inspection (cipher start/grant)
-            var isCipheredHint = mp.cipherActive
+            // Passive MT encryption control inspection (EN 300 175-3: mtHdr == 5)
             if (isMt && afield.size >= 6) {
-                val info = DectKeyParser.parseCipherInfoOctet3(afield[2].toInt() and 0xFF)
-                if (info.enabled && !mp.cipherActive) {
-                    mp.cipherActive = true
-                    mp.cipherAlgo = info.algoId
-                    mp.audit.sawPtAuth = true
-                    mp.audit.onCipherEnabled(mp.rxId) { auditEvents += it }
-                    isCipheredHint = true
+                val mtHdr = (afield[1].toInt() ushr 4) and 0x0F
+                val mtCmd = afield[1].toInt() and 0x0F
+                if (mtHdr == 5) {
+                    when (mtCmd) {
+                        0x1, 0x9, 0x2, 0xA -> if (!mp.cipherActive) {
+                            mp.cipherActive = true
+                            mp.audit.sawPtAuth = true
+                            mp.audit.onCipherEnabled(mp.rxId) { auditEvents += it }
+                        }
+                        0x5, 0x6, 0xB -> mp.cipherActive = false
+                    }
                 }
             }
+            val isCipheredHint = mp.cipherActive
 
-            // Passive IV-reuse observation using (MFN, frameNum, slot) when cipher active
-            if (mp.cipherActive) {
-                val iv35 = ((mp.mfn.toLong() and 0xFFFFFFL) shl 11) or
-                    ((frameNum.toLong() and 0x0FL) shl 7) or
-                    (slot.toLong() and 0x1FL)
+            // Passive IV-reuse observation using standard DSC IV (FN + MFN)
+            if (mp.cipherActive && mp.mfnSynced) {
+                val iv35 = DscCipher.buildIvBasic(frameNum, mp.mfn)
                 mp.audit.checkIv(iv35, if (isPp) 1 else 0, mp.rxId) { auditEvents += it }
             }
 

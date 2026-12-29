@@ -3,7 +3,10 @@ package com.dedective.app.core
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.coroutineContext
 
 /**
  * Android AudioTrack output engine for decoded 8 kHz, 16-bit mono DECT PCM voice.
@@ -45,12 +48,13 @@ class DectAudioTrack {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
 
-        audioTrack.setVolume(if (muted) 0f else volume.coerceIn(0f, 1f))
+        audioTrack.setVolume(if (!enabled || muted) 0f else volume.coerceIn(0f, 1f))
         audioTrack.play()
         track = audioTrack
         running.set(true)
     }
 
+    @Synchronized
     fun applyGain(isEnabled: Boolean, isMuted: Boolean, vol: Float) {
         enabled = isEnabled
         muted = isMuted
@@ -60,20 +64,32 @@ class DectAudioTrack {
         }
     }
 
-    fun writePcm(samples: ShortArray) {
-        if (!running.get() || !enabled || samples.isEmpty()) return
-        val t = track ?: return
-        val gain = if (muted) 0f else volume
-        if (gain <= 0f) return
-        val scaled = if (gain >= 0.99f) {
-            samples
-        } else {
-            ShortArray(samples.size) { i ->
-                (samples[i] * gain).toInt().coerceIn(-32768, 32767).toShort()
+    @Synchronized
+    fun writePcm(samples: ShortArray): Int {
+        if (!running.get() || !enabled || muted || volume <= 0f || samples.isEmpty()) return 0
+        val t = track ?: return 0
+        return runCatching {
+            t.write(samples, 0, samples.size, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
+        }.getOrDefault(0)
+    }
+
+    suspend fun writePcmPaced(samples: ShortArray) {
+        if (samples.isEmpty()) return
+        var offset = 0
+        while (offset < samples.size && running.get() && coroutineContext.isActive) {
+            val written = synchronized(this) {
+                if (!running.get()) return
+                val t = track ?: return
+                runCatching {
+                    t.write(samples, offset, samples.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                }.getOrDefault(-1)
             }
-        }
-        runCatching {
-            t.write(scaled, 0, scaled.size, AudioTrack.WRITE_BLOCKING)
+            if (written < 0) break
+            if (written == 0) {
+                delay(10L)
+            } else {
+                offset += written
+            }
         }
     }
 
