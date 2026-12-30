@@ -41,11 +41,18 @@ class DectPacketReceiver(
     private val dcBlocker = DcBlocker(0.9999f)
     private val phaseDiff = PhaseDiff()
 
-    // 4-phase interleaved shift registers (matching src/packet_receiver.cpp)
+    private enum class SyncState { WAIT_BEGIN, WAIT_END, POST_WAIT }
+
+    // 4-phase interleaved shift registers & energy window (matching src/packet_receiver.cpp)
     private val syncShifts = IntArray(4)
-    private var sampleIndex = 0
-    private var capturing = false
-    private var capturePhase = 0
+    private val smplBuf = FloatArray(SMPL_BUF_LEN)
+    private var smplBufIdx = 0
+    private var syncState = SyncState.WAIT_BEGIN
+    private var beginPos = 0
+    private var endPos = 0
+    private var smplCnt = 0
+    private var sampleIndex = 0L
+    private var captureSyncSample = 0L
     private var captureIsPp = false
     private var captureTargetBits = P32_BITS
     private val captureBits = ByteArray(D80_BITS)
@@ -65,6 +72,8 @@ class DectPacketReceiver(
         var frameNumber = 0
         var multiframeNum = 0
         var mfnSynced = false
+        var hasLastSample = false
+        var lastPacketSample = 0L
         var cipherActive = false
         var cipherAlgo = 0
         var dscSupported = false
@@ -123,8 +132,14 @@ class DectPacketReceiver(
         dcBlocker.reset()
         phaseDiff.reset()
         syncShifts.fill(0)
-        sampleIndex = 0
-        capturing = false
+        smplBuf.fill(0f)
+        smplBufIdx = 0
+        syncState = SyncState.WAIT_BEGIN
+        beginPos = 0
+        endPos = 0
+        smplCnt = 0
+        sampleIndex = 0L
+        captureSyncSample = 0L
         captureBitCount = 0
         resetPart(rfpState)
         resetPart(ppState)
@@ -139,6 +154,8 @@ class DectPacketReceiver(
         ps.frameNumber = 0
         ps.multiframeNum = 0
         ps.mfnSynced = false
+        ps.hasLastSample = false
+        ps.lastPacketSample = 0L
         ps.cipherActive = false
         ps.cipherAlgo = 0
         ps.dscSupported = false
@@ -156,8 +173,30 @@ class DectPacketReceiver(
         ps.cLen = 0
     }
 
+    private fun findBestSmplPoint(): Int {
+        if (beginPos == endPos) return 0
+        var maxVal = 0f
+        var maxIndex = beginPos
+        var pos = beginPos
+        while (true) {
+            var acc = 0f
+            var index = pos
+            for (j in 0 until 32) {
+                acc += kotlin.math.abs(smplBuf[index])
+                index = (index - 4) and (SMPL_BUF_LEN - 1)
+            }
+            if (acc > maxVal) {
+                maxVal = acc
+                maxIndex = pos
+            }
+            if (pos == endPos) break
+            pos = (pos + 1) and (SMPL_BUF_LEN - 1)
+        }
+        return (endPos - maxIndex) and (SMPL_BUF_LEN - 1)
+    }
+
     /**
-     * Ingests raw interleaved signed 8-bit I/Q (.cs8) samples from HackRF at 4.608 Msps.
+     * Ingests raw interleaved signed 8-bit I/Q (.cs8) samples at 4.608 Msps.
      */
     fun processCs8Buffer(buf: ByteArray, length: Int, dcBlockEnabled: Boolean) {
         val samplePairs = length / 2
@@ -172,25 +211,43 @@ class DectPacketReceiver(
             val pd = phaseDiff.process(re, im)
             // Bit decision matching src/packet_receiver.cpp: positive phase -> 0, negative -> 1
             val bit = if (pd >= 0f) 0 else 1
-            val phase = sampleIndex and 3
+            val phase = (sampleIndex and 3L).toInt()
+            val shift = (syncShifts[phase] shl 1) or bit
+            syncShifts[phase] = shift
+            smplBuf[smplBufIdx] = pd
 
-            if (!capturing) {
-                val shift = (syncShifts[phase] shl 1) or bit
-                syncShifts[phase] = shift
-                if (shift == RFP_SYNC_WORD || shift == PP_SYNC_WORD) {
-                    capturing = true
-                    capturePhase = phase
-                    captureIsPp = (shift == PP_SYNC_WORD)
-                    captureTargetBits = if (d80Enabled) D80_BITS else P32_BITS
-                    captureBitCount = 0
+            when (syncState) {
+                SyncState.WAIT_BEGIN -> {
+                    if (shift == RFP_SYNC_WORD || shift == PP_SYNC_WORD) {
+                        captureIsPp = (shift == PP_SYNC_WORD)
+                        beginPos = smplBufIdx
+                        syncState = SyncState.WAIT_END
+                    }
                 }
-            } else if (phase == capturePhase) {
-                captureBits[captureBitCount++] = bit.toByte()
-                if (captureBitCount >= captureTargetBits) {
-                    capturing = false
-                    finalizePacket(captureIsPp, captureTargetBits)
+                SyncState.WAIT_END -> {
+                    val expected = if (captureIsPp) PP_SYNC_WORD else RFP_SYNC_WORD
+                    if (shift != expected) {
+                        endPos = (smplBufIdx - 1) and (SMPL_BUF_LEN - 1)
+                        smplCnt = (1 + findBestSmplPoint()) and 3
+                        captureSyncSample = sampleIndex
+                        captureTargetBits = if (d80Enabled) D80_BITS else P32_BITS
+                        captureBitCount = 0
+                        syncState = SyncState.POST_WAIT
+                    }
+                }
+                SyncState.POST_WAIT -> {
+                    if (smplCnt == 0) {
+                        captureBits[captureBitCount++] = bit.toByte()
+                        if (captureBitCount >= captureTargetBits) {
+                            syncState = SyncState.WAIT_BEGIN
+                            finalizePacket(captureIsPp, captureTargetBits, captureSyncSample)
+                        }
+                    }
                 }
             }
+
+            smplBufIdx = (smplBufIdx + 1) and (SMPL_BUF_LEN - 1)
+            smplCnt = (smplCnt + 1) and 3
             sampleIndex++
         }
     }
@@ -208,7 +265,7 @@ class DectPacketReceiver(
         }
     }
 
-    private fun finalizePacket(isPp: Boolean, bitLen: Int) {
+    private fun finalizePacket(isPp: Boolean, bitLen: Int, pktSample: Long) {
         val ps = if (isPp) ppState else rfpState
         val auth = if (isPp && rfpState.qtSynced) rfpState else ps
         val isD80 = bitLen >= D80_BITS
@@ -224,11 +281,28 @@ class DectPacketReceiver(
         }
         ps.packetsOk++
 
-        // Advance frame counter on RFP packets
+        // Sample-accurate slot & missed-frame tracking (46,080 samples = 10 ms DECT frame)
+        ps.slot = ((pktSample % INTER_FRAME_SAMPLES) / INTER_SLOT_SAMPLES).toInt().coerceIn(0, 23)
+        val seqDiff = if (!ps.hasLastSample) {
+            ps.hasLastSample = true
+            ps.lastPacketSample = pktSample
+            1
+        } else {
+            val elapsed = (pktSample - ps.lastPacketSample).coerceAtLeast(0L)
+            ps.lastPacketSample = pktSample
+            val rem = elapsed % INTER_FRAME_SAMPLES
+            when {
+                rem < TIME_TOL -> (elapsed / INTER_FRAME_SAMPLES).toInt().coerceIn(1, 32)
+                INTER_FRAME_SAMPLES - rem <= TIME_TOL -> (1L + elapsed / INTER_FRAME_SAMPLES).toInt().coerceIn(1, 32)
+                else -> 1
+            }
+        }
+
+        // Advance frame counter across elapsed 10ms frames on RFP packets
         if (!isPp && ps.qtSynced) {
-            val nextFn = ps.frameNumber + 1
+            val nextFn = ps.frameNumber + seqDiff
             if (ps.mfnSynced && nextFn >= 16) {
-                ps.multiframeNum = (ps.multiframeNum + 1) and 0xFFFFFF
+                ps.multiframeNum = (ps.multiframeNum + (nextFn ushr 4)) and 0xFFFFFF
             }
             ps.frameNumber = nextFn and 0x0F
             ppState.frameNumber = ps.frameNumber
@@ -310,7 +384,6 @@ class DectPacketReceiver(
         }
 
         ps.voicePresent = ((header ushr 1) and 0x07) == 0
-        ps.slot = if (isPp) 12 else 0
 
         val bLen = if (isD80) 100 else 40
         val bRaw = ByteArray(bLen)
@@ -500,6 +573,10 @@ class DectPacketReceiver(
     companion object {
         const val P32_BITS = 388
         const val D80_BITS = 868
+        private const val SMPL_BUF_LEN = 128
+        private const val INTER_SLOT_SAMPLES = 480L * 4L
+        private const val INTER_FRAME_SAMPLES = INTER_SLOT_SAMPLES * 24L
+        private const val TIME_TOL = 10L
         private const val RFP_SYNC_WORD = 0xAAAAE98A.toInt()
         private const val PP_SYNC_WORD = 0x55551675
 

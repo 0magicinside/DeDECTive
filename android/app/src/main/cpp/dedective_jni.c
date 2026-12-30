@@ -305,8 +305,16 @@ Java_com_dedective_app_core_NativeCryptoAttack_nativeExtractSilenceKsFromPcap(
         return -4;
     }
 
-    uint32_t mfn_by_dir[2] = {0, 0};
-    uint8_t  last_fn[2]    = {0xFF, 0xFF};
+    static const uint16_t rcrc_tbl[16] = {
+        0x0000u, 0x0589u, 0x0b12u, 0x0e9bu, 0x1624u, 0x13adu, 0x1d36u, 0x18bfu,
+        0x2c48u, 0x29c1u, 0x275au, 0x22d3u, 0x3a6cu, 0x3fe5u, 0x317eu, 0x34f7u
+    };
+
+    uint32_t mfn_shared  = 0;
+    bool     mfn_synced  = false;
+    uint8_t  last_fn[2]  = {0xFFu, 0xFFu};
+    bool     saw_mt      = false;
+    bool     cipher_on   = false;
     uint8_t  pkt[512];
     uint8_t  rhdr[16];
 
@@ -320,18 +328,59 @@ Java_com_dedective_app_core_NativeCryptoAttack_nativeExtractSilenceKsFromPcap(
             continue;
         }
         if (fread(pkt, 1, incl_len, fp) != incl_len) break;
-        if (incl_len < 72u) continue;
+        if (incl_len < 72u || incl_len >= 130u) continue;
         if (pkt[12] != 0x23u || pkt[13] != 0x23u) continue;
+
+        /* Verify A-field RCRC-16 on pkt[24..31] */
+        uint16_t rcrc = 0u;
+        for (int b = 0; b < 6; b++) {
+            uint8_t v = pkt[24 + b];
+            unsigned idx = (rcrc >> 12) ^ (v >> 4);
+            rcrc = (uint16_t)(rcrc_tbl[idx & 0x0Fu] ^ (uint16_t)(rcrc << 4));
+            idx = (rcrc >> 12) ^ (v & 0x0Fu);
+            rcrc = (uint16_t)(rcrc_tbl[idx & 0x0Fu] ^ (uint16_t)(rcrc << 4));
+        }
+        rcrc ^= 0x0001u;
+        uint16_t recv_rcrc = ((uint16_t)pkt[30] << 8) | (uint16_t)pkt[31];
+        if (rcrc != recv_rcrc) continue;
 
         uint8_t fn = pkt[17] & 0x0Fu;
         bool is_pp = (pkt[22] == 0x16u && pkt[23] == 0x75u);
         int d = is_pp ? 1 : 0;
-        if (last_fn[d] != 0xFFu && fn < last_fn[d]) {
-            mfn_by_dir[d] = (mfn_by_dir[d] + 1u) & 0xFFFFFFu;
+        if (!is_pp && last_fn[0] != 0xFFu && fn < last_fn[0] && mfn_synced) {
+            mfn_shared = (mfn_shared + 1u) & 0xFFFFFFu;
         }
         last_fn[d] = fn;
 
-        uint64_t iv = dsc_build_iv_basic(fn, mfn_by_dir[d]);
+        uint8_t ta = (pkt[24] >> 5) & 0x07u;
+        if (ta == 4u) {
+            /* Qt system info: qh == 6 carries authoritative 24-bit MFN in pkt[27..29] */
+            uint8_t qh = (pkt[25] >> 4) & 0x0Fu;
+            if (qh == 6u) {
+                mfn_shared = ((uint32_t)pkt[27] << 16) |
+                             ((uint32_t)pkt[28] << 8)  |
+                             (uint32_t)pkt[29];
+                mfn_synced = true;
+            }
+        } else if (ta == 2u) {
+            /* MT encryption control (mtHdr == 5) */
+            uint8_t mt_hdr = (pkt[25] >> 4) & 0x0Fu;
+            uint8_t mt_cmd = pkt[25] & 0x0Fu;
+            if (mt_hdr == 5u) {
+                saw_mt = true;
+                if (mt_cmd == 0x1u || mt_cmd == 0x9u || mt_cmd == 0x2u || mt_cmd == 0xAu) {
+                    cipher_on = true;
+                } else if (mt_cmd == 0x5u || mt_cmd == 0x6u || mt_cmd == 0xBu) {
+                    cipher_on = false;
+                }
+            }
+        }
+
+        bool voice_present = ((pkt[24] >> 1) & 0x07u) == 0u;
+        if (!mfn_synced || !voice_present) continue;
+        if (saw_mt && !cipher_on) continue;
+
+        uint64_t iv = dsc_build_iv_basic(fn, mfn_shared);
         dsc_direction_t dir = is_pp ? DSC_DIR_PP_TO_FP : DSC_DIR_FP_TO_PP;
         dsc_collector_try_b_silence(&col, iv, dir, &pkt[32]);
     }
