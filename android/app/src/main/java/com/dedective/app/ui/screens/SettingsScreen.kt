@@ -90,6 +90,10 @@ fun SettingsScreen(
     onAuditFileNameChange: (String) -> Unit,
     onToggleAudit: () -> Unit,
     onShareAudit: () -> Unit,
+    onRefreshDebugLogs: () -> Unit,
+    onCopyDebugLogs: () -> Unit,
+    onShareDebugLogs: () -> Unit,
+    onClearDebugLogs: () -> Unit,
     onReopenDisclaimer: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -618,6 +622,99 @@ fun SettingsScreen(
                                 imageVector = Icons.Filled.Share,
                                 contentDescription = stringResource(R.string.cd_export_share),
                                 tint = RfColors.Cyan
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // In-App Debug Logs & Crash Report Card (zero-permission own-PID logcat)
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = RfColors.CardBg),
+                border = BorderStroke(
+                    1.dp,
+                    if (state.lastCrashText.isNotBlank()) RfColors.VoiceRed.copy(alpha = 0.6f) else RfColors.Border
+                )
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Debug Logs & Crash Report", style = MaterialTheme.typography.titleSmall, color = RfColors.Cyan)
+                        if (state.lastCrashText.isNotBlank()) {
+                            Text("CRASH SAVED", style = MaterialTheme.typography.labelSmall, color = RfColors.VoiceRed)
+                        }
+                    }
+                    Text(
+                        text = "Reads this app's own logcat & last uncaught crash directly on-device (no PC, Root, or Shizuku needed).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RfColors.MutedText
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Button(
+                            onClick = onRefreshDebugLogs,
+                            colors = ButtonDefaults.buttonColors(containerColor = RfColors.SlateBlue),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Refresh", style = MaterialTheme.typography.labelSmall)
+                        }
+                        OutlinedButton(
+                            onClick = onCopyDebugLogs,
+                            enabled = state.debugLogText.isNotBlank() || state.lastCrashText.isNotBlank(),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Copy", style = MaterialTheme.typography.labelSmall)
+                        }
+                        OutlinedButton(
+                            onClick = onShareDebugLogs,
+                            enabled = state.debugLogText.isNotBlank() || state.lastCrashText.isNotBlank(),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Share", style = MaterialTheme.typography.labelSmall)
+                        }
+                        TextButton(
+                            onClick = onClearDebugLogs,
+                            enabled = state.debugLogText.isNotBlank() || state.lastCrashText.isNotBlank()
+                        ) {
+                            Text("Clear", style = MaterialTheme.typography.labelSmall, color = RfColors.MutedText)
+                        }
+                    }
+
+                    if (state.lastCrashText.isNotBlank()) {
+                        Surface(
+                            color = RfColors.VoiceRed.copy(alpha = 0.1f),
+                            border = BorderStroke(1.dp, RfColors.VoiceRed.copy(alpha = 0.45f)),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = state.lastCrashText.take(2000),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RfColors.VoiceRed,
+                                modifier = Modifier.padding(8.dp)
+                            )
+                        }
+                    }
+
+                    if (state.debugLogText.isNotBlank()) {
+                        Surface(
+                            color = RfColors.CanvasBg,
+                            border = BorderStroke(1.dp, RfColors.GridLine),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = state.debugLogText.takeLast(3500),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RfColors.PrimaryText,
+                                modifier = Modifier.padding(8.dp)
                             )
                         }
                     }
