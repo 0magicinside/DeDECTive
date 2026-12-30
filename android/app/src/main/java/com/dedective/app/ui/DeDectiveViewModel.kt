@@ -219,6 +219,10 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         refreshUsbDevices()
+        val existingKs = File(exportsDir(), "live_ks.bin")
+        if (existingKs.exists() && existingKs.length() >= 50L) {
+            _uiState.update { it.copy(liveKsSamplesCount = existingKs.length() / 50L) }
+        }
     }
 
     fun acceptDisclaimer() {
@@ -1086,11 +1090,15 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         val useRtlTcp = _uiState.value.selectedSource == SourceType.RTL_SDR ||
             (_uiState.value.selectedSource == SourceType.AUTO && !hasHackRf && hasRtlUsb)
 
+        val hasHardware = usePluto || useRtlTcp || hasHackRf
         _uiState.update {
             it.copy(
                 tunedChannelIndex = channelIndex,
                 mode = CaptureMode.NARROWBAND,
                 currentTab = AppTab.CHANNEL,
+                packetsSeen = if (hasHardware) 0L else it.packetsSeen,
+                parts = if (hasHardware) emptyList() else it.parts,
+                audioFramesPlayed = if (hasHardware) 0L else it.audioFramesPlayed,
                 statusMessage = "Tuned Ch ${ch.number} (${ch.formattedMhz} MHz)"
             )
         }
