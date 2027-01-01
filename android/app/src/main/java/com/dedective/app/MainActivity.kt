@@ -143,24 +143,31 @@ private fun DeDectiveApp(
     }
 
     DisposableEffect(context) {
+        fun extractUsbDevice(intent: Intent?): UsbDevice? =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent?.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent?.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+            }
+
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
-                val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent?.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent?.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                }
+                val device = extractUsbDevice(intent)
                 when (intent?.action) {
                     UsbSdrDetector.ACTION_USB_PERMISSION -> {
                         val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
                         viewModel.onUsbPermissionResult(device?.productName ?: device?.deviceName, granted)
                     }
                     UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                        viewModel.onUsbDeviceAttached(device?.deviceName)
+                        if (device != null && UsbSdrDetector.isSupportedSdr(device.vendorId, device.productId)) {
+                            viewModel.onUsbDeviceAttached(device.deviceName)
+                        }
                     }
                     UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                        viewModel.onUsbDeviceDetached(device?.productName ?: device?.deviceName)
+                        if (device != null && UsbSdrDetector.isSupportedSdr(device.vendorId, device.productId)) {
+                            viewModel.onUsbDeviceDetached(device.productName ?: device.deviceName)
+                        }
                     }
                 }
             }
@@ -171,7 +178,20 @@ private fun DeDectiveApp(
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
         }
         ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+
+        val activity = context as? ComponentActivity
+        val newIntentListener = androidx.core.util.Consumer<Intent> { intent ->
+            if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
+                val dev = extractUsbDevice(intent)
+                if (dev == null || UsbSdrDetector.isSupportedSdr(dev.vendorId, dev.productId)) {
+                    viewModel.onUsbDeviceAttached(dev?.deviceName)
+                }
+            }
+        }
+        activity?.addOnNewIntentListener(newIntentListener)
+
         onDispose {
+            activity?.removeOnNewIntentListener(newIntentListener)
             runCatching { context.unregisterReceiver(receiver) }
         }
     }

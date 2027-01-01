@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import java.io.File
 
 /**
@@ -26,13 +27,28 @@ object ExportSaver {
                 }
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                     ?: return null
-                resolver.openOutputStream(uri)?.use { out ->
-                    sourceFile.inputStream().use { input -> input.copyTo(out) }
-                } ?: return null
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-                "Downloads/DeDECTive/${sourceFile.name}"
+                try {
+                    val os = resolver.openOutputStream(uri)
+                    if (os == null) {
+                        runCatching { resolver.delete(uri, null, null) }
+                        return null
+                    }
+                    os.use { out ->
+                        sourceFile.inputStream().use { input -> input.copyTo(out) }
+                    }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } catch (e: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
+                }
+                val resolvedName = runCatching {
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                }.getOrNull() ?: sourceFile.name
+                "Downloads/DeDECTive/$resolvedName"
             } else {
                 val dir = File(
                     context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),

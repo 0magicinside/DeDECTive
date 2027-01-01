@@ -70,6 +70,7 @@ import com.dedective.app.core.PartType
 import com.dedective.app.core.PcapAuditSummary
 import com.dedective.app.core.PcapDectPacket
 import com.dedective.app.core.SecurityFinding
+import com.dedective.app.core.SourceType
 import com.dedective.app.ui.DeDectiveUiState
 import com.dedective.app.ui.theme.JetBrainsMonoFontFamily
 import com.dedective.app.ui.theme.RfColors
@@ -137,7 +138,7 @@ fun ChannelScreen(
                             onAutoCalibratePpm = onAutoCalibratePpm
                         )
                     }
-                    if (slotPairs.size > 1) {
+                    if (slotPairs.size > 1 || selPair != null) {
                         item {
                             SlotPairSelectorRow(
                                 slotPairs = slotPairs,
@@ -229,7 +230,7 @@ fun ChannelScreen(
                     )
                 }
 
-                if (slotPairs.size > 1) {
+                if (slotPairs.size > 1 || selPair != null) {
                     item {
                         SlotPairSelectorRow(
                             slotPairs = slotPairs,
@@ -402,11 +403,18 @@ private fun TunedChannelHeaderCard(
                 }
             }
 
+            val isRtlBackend = state.selectedSource == SourceType.RTL_SDR ||
+                (state.selectedSource == SourceType.AUTO &&
+                    state.connectedSdrs.any { it.sourceType == SourceType.RTL_SDR } &&
+                    state.connectedSdrs.none { it.sourceType == SourceType.HACKRF })
+
             Spacer(modifier = Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Text("Packets: ${state.packetsSeen}", style = MaterialTheme.typography.labelMedium, color = RfColors.PrimaryText)
                 Text("Parts: ${state.parts.size}", style = MaterialTheme.typography.labelMedium, color = RfColors.PrimaryText)
-                Text("PPM: ${state.rtlPpm}", style = MaterialTheme.typography.labelMedium, color = RfColors.Cyan)
+                if (isRtlBackend) {
+                    Text("PPM: ${state.rtlPpm}", style = MaterialTheme.typography.labelMedium, color = RfColors.Cyan)
+                }
             }
 
             Spacer(modifier = Modifier.height(8.dp))
@@ -426,16 +434,18 @@ private fun TunedChannelHeaderCard(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(stringResource(R.string.action_open_pcap), color = RfColors.Amber)
                 }
-                OutlinedButton(
-                    onClick = onAutoCalibratePpm,
-                    enabled = !state.ppmCalibrating,
-                    border = BorderStroke(1.dp, RfColors.Cyan.copy(alpha = 0.7f))
-                ) {
-                    Text(
-                        text = if (state.ppmCalibrating) "PPM…" else "Auto-PPM",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = RfColors.Cyan
-                    )
+                if (isRtlBackend) {
+                    OutlinedButton(
+                        onClick = onAutoCalibratePpm,
+                        enabled = !state.ppmCalibrating,
+                        border = BorderStroke(1.dp, RfColors.Cyan.copy(alpha = 0.7f))
+                    ) {
+                        Text(
+                            text = if (state.ppmCalibrating) "PPM…" else "Auto-PPM",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = RfColors.Cyan
+                        )
+                    }
                 }
                 if (state.pcapSummary != null) {
                     TextButton(
