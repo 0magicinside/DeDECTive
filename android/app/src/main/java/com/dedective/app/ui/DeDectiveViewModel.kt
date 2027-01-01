@@ -22,6 +22,7 @@ import com.dedective.app.core.DectKeyParser
 import com.dedective.app.core.DectPacketReceiver
 import com.dedective.app.core.DectPcapReader
 import com.dedective.app.core.DectPcapWriter
+import com.dedective.app.core.DectWavWriter
 import com.dedective.app.core.DetectedUsbSdr
 import com.dedective.app.core.FindingSeverity
 import com.dedective.app.core.FrameCategory
@@ -35,6 +36,7 @@ import com.dedective.app.core.PcapAuditSummary
 import com.dedective.app.core.PlutoIioSource
 import com.dedective.app.core.RtlSdrUsbSource
 import com.dedective.app.core.RtlTcpSource
+import com.dedective.app.core.SdrCaptureService
 import com.dedective.app.core.SecurityFinding
 import com.dedective.app.core.SourceType
 import com.dedective.app.core.UsbDeviceDiagnostic
@@ -132,10 +134,13 @@ data class DeDectiveUiState(
     val decodedFrames: List<DecodedFrameEntry> = emptyList(),
     val findings: List<SecurityFinding> = emptyList(),
     val debugLogText: String = "",
-    val lastCrashText: String = ""
+    val lastCrashText: String = "",
+    val wavFileName: String = "voice.wav",
+    val wavActive: Boolean = false
 )
 
 class DeDectiveViewModel(application: Application) : AndroidViewModel(application) {
+    private val prefs = application.getSharedPreferences("dedective_prefs", Context.MODE_PRIVATE)
     private val _uiState = MutableStateFlow(DeDectiveUiState())
     val uiState: StateFlow<DeDectiveUiState> = _uiState.asStateFlow()
 
@@ -154,6 +159,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     private var recoveryJob: Job? = null
     private var pcapWriter: DectPcapWriter? = null
     private var auditWriter: AuditLogWriter? = null
+    private var wavWriter: DectWavWriter? = null
     private var activeKeyBytes: ByteArray? = null
     @Volatile private var activeReceiver: DectPacketReceiver? = null
     private var mixFrame: ShortArray? = null
@@ -221,6 +227,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     init {
+        loadSavedPrefs()
         refreshUsbDevices()
         val existingKs = File(exportsDir(), "live_ks.bin")
         if (existingKs.exists() && existingKs.length() >= 50L) {
@@ -230,6 +237,62 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         if (crash.isNotBlank()) {
             _uiState.update { it.copy(lastCrashText = crash) }
         }
+    }
+
+    private fun loadSavedPrefs() {
+        val bandName = prefs.getString("activeBand", DectBand.EU.name) ?: DectBand.EU.name
+        val band = runCatching { DectBand.valueOf(bandName) }.getOrDefault(DectBand.EU)
+        val srcName = prefs.getString("selectedSource", SourceType.AUTO.name) ?: SourceType.AUTO.name
+        val src = runCatching { SourceType.valueOf(srcName) }.getOrDefault(SourceType.AUTO)
+        val bfName = prefs.getString("bfieldFormat", BFieldFormat.UNPROTECTED.name) ?: BFieldFormat.UNPROTECTED.name
+        val bf = runCatching { BFieldFormat.valueOf(bfName) }.getOrDefault(BFieldFormat.UNPROTECTED)
+        _uiState.update { st ->
+            st.copy(
+                activeBand = band,
+                selectedSource = src,
+                rtlPpm = prefs.getInt("rtlPpm", 0).coerceIn(-120, 120),
+                lnaGain = prefs.getInt("lnaGain", 32).coerceIn(0, 40),
+                vgaGain = prefs.getInt("vgaGain", 20).coerceIn(0, 62),
+                ampEnabled = prefs.getBoolean("ampEnabled", false),
+                dcBlockEnabled = prefs.getBoolean("dcBlockEnabled", true),
+                wakeLockEnabled = prefs.getBoolean("wakeLockEnabled", true),
+                rtlTcpHost = prefs.getString("rtlTcpHost", "127.0.0.1") ?: "127.0.0.1",
+                rtlTcpPort = prefs.getString("rtlTcpPort", "1234") ?: "1234",
+                plutoHost = prefs.getString("plutoHost", PlutoIioSource.DEFAULT_HOST) ?: PlutoIioSource.DEFAULT_HOST,
+                plutoPort = prefs.getString("plutoPort", PlutoIioSource.DEFAULT_PORT.toString()) ?: PlutoIioSource.DEFAULT_PORT.toString(),
+                audioVolume = prefs.getFloat("audioVolume", 0.8f).coerceIn(0f, 1f),
+                d80Enabled = prefs.getBoolean("d80Enabled", false),
+                bfieldFormat = bf,
+                followCall = prefs.getBoolean("followCall", false),
+                snapshot = st.snapshot.copy(
+                    channels = band.channels().map { ch ->
+                        WidebandChannelView(channelNumber = ch.number, freqHz = ch.freqHz)
+                    }
+                )
+            )
+        }
+    }
+
+    private fun savePrefs() {
+        val st = _uiState.value
+        prefs.edit()
+            .putString("activeBand", st.activeBand.name)
+            .putString("selectedSource", st.selectedSource.name)
+            .putInt("rtlPpm", st.rtlPpm)
+            .putInt("lnaGain", st.lnaGain)
+            .putInt("vgaGain", st.vgaGain)
+            .putBoolean("ampEnabled", st.ampEnabled)
+            .putBoolean("dcBlockEnabled", st.dcBlockEnabled)
+            .putBoolean("wakeLockEnabled", st.wakeLockEnabled)
+            .putString("rtlTcpHost", st.rtlTcpHost)
+            .putString("rtlTcpPort", st.rtlTcpPort)
+            .putString("plutoHost", st.plutoHost)
+            .putString("plutoPort", st.plutoPort)
+            .putFloat("audioVolume", st.audioVolume)
+            .putBoolean("d80Enabled", st.d80Enabled)
+            .putString("bfieldFormat", st.bfieldFormat.name)
+            .putBoolean("followCall", st.followCall)
+            .apply()
     }
 
     fun refreshDebugLogs() {
@@ -327,24 +390,29 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             )
         }
+        savePrefs()
     }
 
     fun setSourceType(source: SourceType) {
         if (_uiState.value.mode != CaptureMode.IDLE) return
         _uiState.update { it.copy(selectedSource = source) }
+        savePrefs()
     }
 
     fun setRtlTcpHost(host: String) {
         _uiState.update { it.copy(rtlTcpHost = host) }
+        savePrefs()
     }
 
     fun setRtlTcpPort(port: String) {
         _uiState.update { it.copy(rtlTcpPort = port.filter { ch -> ch.isDigit() }.take(5)) }
+        savePrefs()
     }
 
     fun setRtlPpm(ppm: Int) {
         val clamped = ppm.coerceIn(-120, 120)
         _uiState.update { it.copy(rtlPpm = clamped) }
+        savePrefs()
         if (_uiState.value.mode != CaptureMode.IDLE) {
             viewModelScope.launch(Dispatchers.IO) {
                 rtlUsb.setFreqCorrection(clamped)
@@ -355,15 +423,18 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setPlutoHost(host: String) {
         _uiState.update { it.copy(plutoHost = host) }
+        savePrefs()
     }
 
     fun setPlutoPort(port: String) {
         _uiState.update { it.copy(plutoPort = port.filter { ch -> ch.isDigit() }.take(5)) }
+        savePrefs()
     }
 
     fun setLnaGain(value: Int) {
         val clamped = value.coerceIn(0, 40)
         _uiState.update { it.copy(lnaGain = clamped) }
+        savePrefs()
         if (_uiState.value.mode != CaptureMode.IDLE) {
             viewModelScope.launch(Dispatchers.IO) {
                 hackRf.setLnaGain(clamped)
@@ -384,6 +455,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     fun setVgaGain(value: Int) {
         val clamped = value.coerceIn(0, 62)
         _uiState.update { it.copy(vgaGain = clamped) }
+        savePrefs()
         if (_uiState.value.mode != CaptureMode.IDLE) {
             viewModelScope.launch(Dispatchers.IO) { hackRf.setVgaGain(clamped) }
         }
@@ -391,6 +463,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setAmpEnabled(enabled: Boolean) {
         _uiState.update { it.copy(ampEnabled = enabled) }
+        savePrefs()
         if (_uiState.value.mode != CaptureMode.IDLE) {
             viewModelScope.launch(Dispatchers.IO) { hackRf.setAmpEnable(enabled) }
         }
@@ -398,10 +471,12 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setDcBlockEnabled(enabled: Boolean) {
         _uiState.update { it.copy(dcBlockEnabled = enabled) }
+        savePrefs()
     }
 
     fun setWakeLockEnabled(enabled: Boolean) {
         _uiState.update { it.copy(wakeLockEnabled = enabled) }
+        savePrefs()
         if (enabled && _uiState.value.mode != CaptureMode.IDLE) {
             acquireWakeLock()
         } else if (!enabled) {
@@ -411,6 +486,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun acquireWakeLock() {
         if (!_uiState.value.wakeLockEnabled) return
+        SdrCaptureService.start(getApplication(), "Live DECT SDR capture active")
         runCatching {
             val pm = getApplication<Application>().getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
             val wl = wakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DeDECTive:SdrCapture").also {
@@ -424,6 +500,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun releaseWakeLock() {
+        SdrCaptureService.stop(getApplication())
         runCatching {
             val wl = wakeLock
             if (wl != null && wl.isHeld) {
@@ -1200,21 +1277,24 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 }
 
-                // Mix RFP + PP into one 80-sample PCM frame and write to Android AudioTrack
+                // Mix RFP + PP into one 80-sample PCM frame and write to Android AudioTrack (+ optional WAV)
                 val pcm = pkt.pcm80
-                if (pcm != null && _uiState.value.audioEnabled) {
+                if (pcm != null && (_uiState.value.audioEnabled || wavWriter != null)) {
                     val first = mixFrame
                     val firstPp = mixFirstIsPp
                     if (first == null) {
                         mixFrame = pcm
                         mixFirstIsPp = pkt.isPp
                     } else if (firstPp != pkt.isPp) {
-                        audioTrack.writePcm(G721Decoder.mixPcm(first, pcm))
+                        val mixed = G721Decoder.mixPcm(first, pcm)
+                        if (_uiState.value.audioEnabled) audioTrack.writePcm(mixed)
+                        runCatching { wavWriter?.writePcm(mixed) }
                         liveAudioFrames++
                         mixFrame = null
                         mixFirstIsPp = null
                     } else {
-                        audioTrack.writePcm(first)
+                        if (_uiState.value.audioEnabled) audioTrack.writePcm(first)
+                        runCatching { wavWriter?.writePcm(first) }
                         liveAudioFrames++
                         mixFrame = pcm
                     }
@@ -1619,6 +1699,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         val clamped = volume.coerceIn(0f, 1f)
         audioTrack.applyGain(_uiState.value.audioEnabled, _uiState.value.audioMuted, clamped)
         _uiState.update { it.copy(audioVolume = clamped) }
+        savePrefs()
     }
 
     fun playPcapAudio() {
@@ -1699,16 +1780,19 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setFollowCall(enabled: Boolean) {
         _uiState.update { it.copy(followCall = enabled) }
+        savePrefs()
     }
 
     fun setD80Enabled(enabled: Boolean) {
         activeReceiver?.d80Enabled = enabled
         _uiState.update { it.copy(d80Enabled = enabled) }
+        savePrefs()
     }
 
     fun setBFieldFormat(format: BFieldFormat) {
         activeReceiver?.bfieldFormat = format
         _uiState.update { it.copy(bfieldFormat = format) }
+        savePrefs()
     }
 
     fun updateDscKeyHex(value: String) {
@@ -1832,6 +1916,43 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 appendAudit(AuditSeverity.INFO, "Audit log recording started: ${file.name}")
             }.onFailure { err ->
                 _uiState.update { it.copy(lastError = "Failed to open audit log: ${err.message}") }
+            }
+        }
+    }
+
+    fun updateWavFileName(name: String) {
+        _uiState.update { it.copy(wavFileName = sanitizeFileName(name, "voice.wav")) }
+    }
+
+    fun toggleWavRecording() {
+        val state = _uiState.value
+        if (state.wavActive) {
+            val frames = wavWriter?.framesWritten ?: 0L
+            wavWriter?.close()
+            wavWriter = null
+            _uiState.update {
+                it.copy(
+                    wavActive = false,
+                    statusMessage = "WAV saved ($frames frames)"
+                )
+            }
+            appendAudit(AuditSeverity.INFO, "WAV recording stopped: ${state.wavFileName} ($frames frames)")
+        } else {
+            runCatching {
+                val file = File(exportsDir(), ensureExtension(state.wavFileName, ".wav"))
+                wavWriter = DectWavWriter(file, DectAudioTrack.SAMPLE_RATE_HZ)
+                _uiState.update {
+                    it.copy(
+                        wavActive = true,
+                        wavFileName = file.name,
+                        lastError = null,
+                        exportedShareFile = file,
+                        statusMessage = "WAV recording started: ${file.name} (8 kHz 16-bit mono)"
+                    )
+                }
+                appendAudit(AuditSeverity.INFO, "WAV recording started: ${file.name}")
+            }.onFailure { err ->
+                _uiState.update { it.copy(lastError = "Failed to open WAV file: ${err.message}") }
             }
         }
     }
@@ -2473,6 +2594,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         releaseWakeLock()
         pcapWriter?.close()
         auditWriter?.close()
+        wavWriter?.close()
         super.onCleared()
     }
 }
