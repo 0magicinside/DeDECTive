@@ -36,7 +36,8 @@ class DectPacketReceiver(
     private val onPacket: (DecodedLivePacket) -> Unit,
     private val onAuditEntry: ((AuditLogEntry) -> Unit)? = null,
     private val onAuthEvent: ((DsaaAuthEvent) -> Unit)? = null,
-    private val onCipheredBfield: ((iv: Long, isPp: Boolean, bfield: ByteArray) -> Unit)? = null
+    private val onCipheredBfield: ((iv: Long, isPp: Boolean, bfield: ByteArray) -> Unit)? = null,
+    private val onComfortPcm: ((isPp: Boolean, pcm80: ShortArray) -> Unit)? = null
 ) {
     private val dcBlocker = DcBlocker(0.9999f)
     private val phaseDiff = PhaseDiff()
