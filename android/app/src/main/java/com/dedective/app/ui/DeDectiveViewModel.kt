@@ -7,6 +7,7 @@ import android.os.PowerManager
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.dedective.app.core.AppLogCollector
 import com.dedective.app.core.AuditLogEntry
 import com.dedective.app.core.AuditLogWriter
 import com.dedective.app.core.AuditSeverity
@@ -129,7 +130,9 @@ data class DeDectiveUiState(
     val plutoPort: String = PlutoIioSource.DEFAULT_PORT.toString(),
     val wakeLockEnabled: Boolean = true,
     val decodedFrames: List<DecodedFrameEntry> = emptyList(),
-    val findings: List<SecurityFinding> = emptyList()
+    val findings: List<SecurityFinding> = emptyList(),
+    val debugLogText: String = "",
+    val lastCrashText: String = ""
 )
 
 class DeDectiveViewModel(application: Application) : AndroidViewModel(application) {
@@ -223,6 +226,43 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         if (existingKs.exists() && existingKs.length() >= 50L) {
             _uiState.update { it.copy(liveKsSamplesCount = existingKs.length() / 50L) }
         }
+        val crash = AppLogCollector.readLastCrash(getApplication())
+        if (crash.isNotBlank()) {
+            _uiState.update { it.copy(lastCrashText = crash) }
+        }
+    }
+
+    fun refreshDebugLogs() {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val (logs, crash) = withContext(Dispatchers.IO) {
+                Pair(AppLogCollector.captureAppLogcat(250), AppLogCollector.readLastCrash(ctx))
+            }
+            _uiState.update { it.copy(debugLogText = logs, lastCrashText = crash) }
+        }
+    }
+
+    fun clearDebugLogs() {
+        AppLogCollector.clearLastCrash(getApplication())
+        _uiState.update { it.copy(debugLogText = "", lastCrashText = "") }
+    }
+
+    fun buildDebugLogClipboardText(): String {
+        val st = _uiState.value
+        return buildString {
+            if (st.lastCrashText.isNotBlank()) {
+                appendLine(st.lastCrashText.trimEnd())
+                appendLine()
+            }
+            if (st.debugLogText.isNotBlank()) {
+                append(st.debugLogText)
+            }
+        }.ifBlank { "No debug logs captured yet." }
+    }
+
+    fun exportDebugReportFile(): File? {
+        val st = _uiState.value
+        return AppLogCollector.buildAndSaveDebugReport(getApplication(), st.debugLogText, st.lastCrashText)
     }
 
     fun acceptDisclaimer() {
@@ -1241,6 +1281,25 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     val liveKs = File(exportsDir(), "live_ks.bin")
                     if (NativeCryptoAttack.nativeAppendSilenceSample(liveKs.absolutePath, iv, isPp, bfield)) {
                         _uiState.update { it.copy(liveKsSamplesCount = it.liveKsSamplesCount + 1L) }
+                    }
+                }
+            },
+            onComfortPcm = { isPp, pcm ->
+                if (_uiState.value.audioEnabled) {
+                    val first = mixFrame
+                    val firstPp = mixFirstIsPp
+                    if (first == null) {
+                        mixFrame = pcm
+                        mixFirstIsPp = isPp
+                    } else if (firstPp != isPp) {
+                        audioTrack.writePcm(G721Decoder.mixPcm(first, pcm))
+                        liveAudioFrames++
+                        mixFrame = null
+                        mixFirstIsPp = null
+                    } else {
+                        audioTrack.writePcm(first)
+                        liveAudioFrames++
+                        mixFrame = pcm
                     }
                 }
             }

@@ -65,6 +65,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.dedective.app.core.AppLogCollector
 import com.dedective.app.core.UsbSdrDetector
 import com.dedective.app.ui.AppTab
 import com.dedective.app.ui.DeDectiveViewModel
@@ -80,6 +81,7 @@ import java.io.File
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLogCollector.installCrashHandler(applicationContext)
         enableEdgeToEdge()
         setContent {
             DeDectiveTheme {
@@ -405,6 +407,16 @@ private fun DeDectiveApp(
                         onShareAudit = {
                             shareFile(viewModel.getExportFile(state.auditLogFileName), "text/plain")
                         },
+                        onRefreshDebugLogs = viewModel::refreshDebugLogs,
+                        onCopyDebugLogs = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("DeDECTive Debug Log", viewModel.buildDebugLogClipboardText()))
+                            Toast.makeText(context, "Debug log copied", Toast.LENGTH_SHORT).show()
+                        },
+                        onShareDebugLogs = {
+                            shareFile(viewModel.exportDebugReportFile(), "text/plain")
+                        },
+                        onClearDebugLogs = viewModel::clearDebugLogs,
                         onReopenDisclaimer = viewModel::reopenDisclaimer,
                         modifier = contentModifier
                     )

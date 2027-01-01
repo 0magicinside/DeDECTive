@@ -36,7 +36,8 @@ class DectPacketReceiver(
     private val onPacket: (DecodedLivePacket) -> Unit,
     private val onAuditEntry: ((AuditLogEntry) -> Unit)? = null,
     private val onAuthEvent: ((DsaaAuthEvent) -> Unit)? = null,
-    private val onCipheredBfield: ((iv: Long, isPp: Boolean, bfield: ByteArray) -> Unit)? = null
+    private val onCipheredBfield: ((iv: Long, isPp: Boolean, bfield: ByteArray) -> Unit)? = null,
+    private val onComfortPcm: ((isPp: Boolean, pcm80: ShortArray) -> Unit)? = null
 ) {
     private val dcBlocker = DcBlocker(0.9999f)
     private val phaseDiff = PhaseDiff()
@@ -295,6 +296,14 @@ class DectPacketReceiver(
                 rem < TIME_TOL -> (elapsed / INTER_FRAME_SAMPLES).toInt().coerceIn(1, 32)
                 INTER_FRAME_SAMPLES - rem <= TIME_TOL -> (1L + elapsed / INTER_FRAME_SAMPLES).toInt().coerceIn(1, 32)
                 else -> 1
+            }
+        }
+
+        // Sequence gap filling with G.721 zero-input continuation (matching src/packet_decoder.cpp)
+        if (!isD80 && seqDiff in 2..8 && ps.qtSynced && ps.voicePresent && onComfortPcm != null) {
+            repeat(seqDiff - 1) {
+                val fill = ShortArray(80) { ps.g721.decodeCodeword(0) }
+                onComfortPcm.invoke(isPp, fill)
             }
         }
 
