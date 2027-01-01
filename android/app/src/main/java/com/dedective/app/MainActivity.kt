@@ -407,6 +407,11 @@ private fun DeDectiveApp(
                         onShareAudit = {
                             shareFile(viewModel.getExportFile(state.auditLogFileName), "text/plain")
                         },
+                        onWavFileNameChange = viewModel::updateWavFileName,
+                        onToggleWav = viewModel::toggleWavRecording,
+                        onShareWav = {
+                            shareFile(viewModel.getExportFile(state.wavFileName), "audio/wav")
+                        },
                         onRefreshDebugLogs = viewModel::refreshDebugLogs,
                         onCopyDebugLogs = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager

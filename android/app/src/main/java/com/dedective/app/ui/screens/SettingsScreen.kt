@@ -90,6 +90,9 @@ fun SettingsScreen(
     onAuditFileNameChange: (String) -> Unit,
     onToggleAudit: () -> Unit,
     onShareAudit: () -> Unit,
+    onWavFileNameChange: (String) -> Unit,
+    onToggleWav: () -> Unit,
+    onShareWav: () -> Unit,
     onRefreshDebugLogs: () -> Unit,
     onCopyDebugLogs: () -> Unit,
     onShareDebugLogs: () -> Unit,
@@ -618,6 +621,41 @@ fun SettingsScreen(
                             Text(if (state.auditLogActive) "Stop" else "REC", style = MaterialTheme.typography.labelSmall)
                         }
                         IconButton(onClick = onShareAudit) {
+                            Icon(
+                                imageVector = Icons.Filled.Share,
+                                contentDescription = stringResource(R.string.cd_export_share),
+                                tint = RfColors.Cyan
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // WAV Audio Export
+                    Text("Voice Audio Recording (8 kHz 16-bit WAV)", style = MaterialTheme.typography.labelSmall, color = RfColors.MutedText)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = state.wavFileName,
+                            onValueChange = onWavFileNameChange,
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.labelSmall.copy(color = RfColors.PrimaryText),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = onToggleWav,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (state.wavActive) RfColors.VoiceRed else RfColors.SlateBlue
+                            ),
+                            modifier = Modifier.testTag("toggle_wav_button")
+                        ) {
+                            Text(if (state.wavActive) "Stop" else "REC", style = MaterialTheme.typography.labelSmall)
+                        }
+                        IconButton(onClick = onShareWav) {
                             Icon(
                                 imageVector = Icons.Filled.Share,
                                 contentDescription = stringResource(R.string.cd_export_share),
