@@ -1283,6 +1283,25 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                         _uiState.update { it.copy(liveKsSamplesCount = it.liveKsSamplesCount + 1L) }
                     }
                 }
+            },
+            onComfortPcm = { isPp, pcm ->
+                if (_uiState.value.audioEnabled) {
+                    val first = mixFrame
+                    val firstPp = mixFirstIsPp
+                    if (first == null) {
+                        mixFrame = pcm
+                        mixFirstIsPp = isPp
+                    } else if (firstPp != isPp) {
+                        audioTrack.writePcm(G721Decoder.mixPcm(first, pcm))
+                        liveAudioFrames++
+                        mixFrame = null
+                        mixFirstIsPp = null
+                    } else {
+                        audioTrack.writePcm(first)
+                        liveAudioFrames++
+                        mixFrame = pcm
+                    }
+                }
             }
         ).apply {
             d80Enabled = state.d80Enabled

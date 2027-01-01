@@ -298,6 +298,14 @@ class DectPacketReceiver(
             }
         }
 
+        // Sequence gap filling with G.721 zero-input continuation (matching src/packet_decoder.cpp)
+        if (!isD80 && seqDiff in 2..8 && ps.qtSynced && ps.voicePresent && onComfortPcm != null) {
+            repeat(seqDiff - 1) {
+                val fill = ShortArray(80) { ps.g721.decodeCodeword(0) }
+                onComfortPcm.invoke(isPp, fill)
+            }
+        }
+
         // Advance frame counter across elapsed 10ms frames on RFP packets
         if (!isPp && ps.qtSynced) {
             val nextFn = ps.frameNumber + seqDiff
