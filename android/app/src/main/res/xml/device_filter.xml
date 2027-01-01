@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- HackRF One, Jawbreaker, rad1o -->
+    <usb-device vendor-id="7504" product-id="24713" />
+    <usb-device vendor-id="7504" product-id="24651" />
+    <usb-device vendor-id="7504" product-id="52245" />
+    <!-- RTL2832U (E4000 / R820T / etc.) -->
+    <usb-device vendor-id="3034" product-id="10296" />
+    <usb-device vendor-id="3034" product-id="10290" />
+    <!-- Analog Devices ADALM-PlutoSDR -->
+    <usb-device vendor-id="1110" product-id="46707" />
+</resources>

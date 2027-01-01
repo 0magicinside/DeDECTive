@@ -2,6 +2,7 @@ package com.dedective.app.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -84,6 +86,9 @@ fun ChannelScreen(
     onAudioEnabledChange: (Boolean) -> Unit,
     onAudioMutedChange: (Boolean) -> Unit,
     onAudioVolumeChange: (Float) -> Unit,
+    onVoiceFilterChange: (Boolean) -> Unit,
+    onSelectSlotPair: (Int?) -> Unit,
+    onAutoCalibratePpm: () -> Unit,
     onPlayPcapAudio: () -> Unit,
     onStopPcapAudio: () -> Unit,
     onFollowCallChange: (Boolean) -> Unit,
@@ -96,8 +101,14 @@ fun ChannelScreen(
 ) {
     val channels = state.activeBand.channels()
     val tuned = channels.getOrElse(state.tunedChannelIndex) { channels.first() }
-    val rfpPart = state.parts.firstOrNull { it.type == PartType.RFP }
-    val ppPart = state.parts.firstOrNull { it.type == PartType.PP }
+    val slotPairs = remember(state.parts) {
+        state.parts.map { it.slot % 12 }.distinct().sorted()
+    }
+    val selPair = state.selectedSlotPair
+    val rfpPart = state.parts.firstOrNull { it.type == PartType.RFP && (selPair == null || it.slot % 12 == selPair) }
+        ?: state.parts.firstOrNull { it.type == PartType.RFP }
+    val ppPart = state.parts.firstOrNull { it.type == PartType.PP && (selPair == null || it.slot % 12 == selPair) }
+        ?: state.parts.firstOrNull { it.type == PartType.PP }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val isWide = maxWidth >= 720.dp
@@ -122,8 +133,18 @@ fun ChannelScreen(
                             freqMhz = tuned.formattedMhz,
                             onBackToScan = onBackToScan,
                             onLoadPcapFile = onLoadPcapFile,
-                            onClearPcap = onClearPcap
+                            onClearPcap = onClearPcap,
+                            onAutoCalibratePpm = onAutoCalibratePpm
                         )
+                    }
+                    if (slotPairs.size > 1) {
+                        item {
+                            SlotPairSelectorRow(
+                                slotPairs = slotPairs,
+                                selectedSlotPair = selPair,
+                                onSelectSlotPair = onSelectSlotPair
+                            )
+                        }
                     }
                     item {
                         Row(
@@ -134,7 +155,7 @@ fun ChannelScreen(
                             PartSummaryCard(stringResource(R.string.label_pp_summary), ppPart, RfColors.SlotPp, Modifier.weight(1f))
                         }
                     }
-                    item { AudioControlsCard(state, onAudioEnabledChange, onAudioMutedChange, onAudioVolumeChange, onPlayPcapAudio, onStopPcapAudio) }
+                    item { AudioControlsCard(state, onAudioEnabledChange, onAudioMutedChange, onAudioVolumeChange, onVoiceFilterChange, onPlayPcapAudio, onStopPcapAudio) }
                     item { CallFollowingCard(state, onFollowCallChange) }
                 }
 
@@ -203,8 +224,19 @@ fun ChannelScreen(
                         freqMhz = tuned.formattedMhz,
                         onBackToScan = onBackToScan,
                         onLoadPcapFile = onLoadPcapFile,
-                        onClearPcap = onClearPcap
+                        onClearPcap = onClearPcap,
+                        onAutoCalibratePpm = onAutoCalibratePpm
                     )
+                }
+
+                if (slotPairs.size > 1) {
+                    item {
+                        SlotPairSelectorRow(
+                            slotPairs = slotPairs,
+                            selectedSlotPair = selPair,
+                            onSelectSlotPair = onSelectSlotPair
+                        )
+                    }
                 }
 
                 state.pcapSummary?.let { summary ->
@@ -233,7 +265,7 @@ fun ChannelScreen(
                     }
                 }
 
-                item { AudioControlsCard(state, onAudioEnabledChange, onAudioMutedChange, onAudioVolumeChange, onPlayPcapAudio, onStopPcapAudio) }
+                item { AudioControlsCard(state, onAudioEnabledChange, onAudioMutedChange, onAudioVolumeChange, onVoiceFilterChange, onPlayPcapAudio, onStopPcapAudio) }
                 item { CallFollowingCard(state, onFollowCallChange) }
 
                 if (state.parts.isEmpty() && state.pcapSummary == null) {
@@ -289,13 +321,53 @@ fun ChannelScreen(
 }
 
 @Composable
+private fun SlotPairSelectorRow(
+    slotPairs: List<Int>,
+    selectedSlotPair: Int?,
+    onSelectSlotPair: (Int?) -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = RfColors.CardBg),
+        border = BorderStroke(1.dp, RfColors.Border)
+    ) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "Active Duplex Calls on Channel (Tap to Isolate Audio)",
+                style = MaterialTheme.typography.labelSmall,
+                color = RfColors.Cyan
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                FilterChip(
+                    selected = selectedSlotPair == null,
+                    onClick = { onSelectSlotPair(null) },
+                    label = { Text("All", style = MaterialTheme.typography.labelSmall) }
+                )
+                slotPairs.forEach { sp ->
+                    FilterChip(
+                        selected = selectedSlotPair == sp,
+                        onClick = { onSelectSlotPair(sp) },
+                        label = { Text("S$sp/${sp + 12}", style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun TunedChannelHeaderCard(
     state: DeDectiveUiState,
     channelNumber: Int,
     freqMhz: String,
     onBackToScan: () -> Unit,
     onLoadPcapFile: () -> Unit,
-    onClearPcap: () -> Unit
+    onClearPcap: () -> Unit,
+    onAutoCalibratePpm: () -> Unit
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = RfColors.CardBg),
@@ -334,6 +406,7 @@ private fun TunedChannelHeaderCard(
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Text("Packets: ${state.packetsSeen}", style = MaterialTheme.typography.labelMedium, color = RfColors.PrimaryText)
                 Text("Parts: ${state.parts.size}", style = MaterialTheme.typography.labelMedium, color = RfColors.PrimaryText)
+                Text("PPM: ${state.rtlPpm}", style = MaterialTheme.typography.labelMedium, color = RfColors.Cyan)
             }
 
             Spacer(modifier = Modifier.height(8.dp))
@@ -353,6 +426,17 @@ private fun TunedChannelHeaderCard(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(stringResource(R.string.action_open_pcap), color = RfColors.Amber)
                 }
+                OutlinedButton(
+                    onClick = onAutoCalibratePpm,
+                    enabled = !state.ppmCalibrating,
+                    border = BorderStroke(1.dp, RfColors.Cyan.copy(alpha = 0.7f))
+                ) {
+                    Text(
+                        text = if (state.ppmCalibrating) "PPM…" else "Auto-PPM",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RfColors.Cyan
+                    )
+                }
                 if (state.pcapSummary != null) {
                     TextButton(
                         onClick = onClearPcap,
@@ -363,6 +447,14 @@ private fun TunedChannelHeaderCard(
                         Text(stringResource(R.string.action_clear_pcap), color = RfColors.MutedText)
                     }
                 }
+            }
+            if (state.ppmCalibrationStatus.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = state.ppmCalibrationStatus,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = RfColors.Amber
+                )
             }
         }
     }
@@ -462,6 +554,7 @@ private fun AudioControlsCard(
     onAudioEnabledChange: (Boolean) -> Unit,
     onAudioMutedChange: (Boolean) -> Unit,
     onAudioVolumeChange: (Float) -> Unit,
+    onVoiceFilterChange: (Boolean) -> Unit,
     onPlayPcapAudio: () -> Unit,
     onStopPcapAudio: () -> Unit
 ) {
@@ -507,6 +600,19 @@ private fun AudioControlsCard(
                     onCheckedChange = onAudioMutedChange,
                     colors = SwitchDefaults.colors(checkedThumbColor = RfColors.Amber),
                     modifier = Modifier.testTag("audio_mute_switch")
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Voice filter (300–3400 Hz + AGC)", style = MaterialTheme.typography.bodyMedium)
+                Switch(
+                    checked = state.voiceFilterEnabled,
+                    onCheckedChange = onVoiceFilterChange,
+                    colors = SwitchDefaults.colors(checkedThumbColor = RfColors.SignalGreen),
+                    modifier = Modifier.testTag("voice_filter_switch")
                 )
             }
             Row(

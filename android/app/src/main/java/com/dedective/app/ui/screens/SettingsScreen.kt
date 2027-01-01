@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
@@ -70,6 +71,7 @@ fun SettingsScreen(
     onRtlTcpHostChange: (String) -> Unit,
     onRtlTcpPortChange: (String) -> Unit,
     onRtlPpmChange: (Int) -> Unit,
+    onAutoCalibratePpm: () -> Unit,
     onPlutoHostChange: (String) -> Unit,
     onPlutoPortChange: (String) -> Unit,
     onIqFormatChange: (IqSampleFormat) -> Unit,
@@ -87,12 +89,15 @@ fun SettingsScreen(
     onPcapFileNameChange: (String) -> Unit,
     onTogglePcap: () -> Unit,
     onSharePcap: () -> Unit,
+    onSavePcapToDownloads: () -> Unit,
     onAuditFileNameChange: (String) -> Unit,
     onToggleAudit: () -> Unit,
     onShareAudit: () -> Unit,
+    onSaveAuditToDownloads: () -> Unit,
     onWavFileNameChange: (String) -> Unit,
     onToggleWav: () -> Unit,
     onShareWav: () -> Unit,
+    onSaveWavToDownloads: () -> Unit,
     onRefreshDebugLogs: () -> Unit,
     onCopyDebugLogs: () -> Unit,
     onShareDebugLogs: () -> Unit,
@@ -318,6 +323,25 @@ fun SettingsScreen(
                             steps = 239,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        OutlinedButton(
+                            onClick = onAutoCalibratePpm,
+                            enabled = !state.ppmCalibrating,
+                            border = BorderStroke(1.dp, RfColors.Cyan.copy(alpha = 0.7f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (state.ppmCalibrating) "Calibrating PPM..." else "Auto-Calibrate PPM (on tuned channel)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RfColors.Cyan
+                            )
+                        }
+                        if (state.ppmCalibrationStatus.isNotBlank()) {
+                            Text(
+                                text = state.ppmCalibrationStatus,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RfColors.Amber
+                            )
+                        }
                     }
 
                     if (state.selectedSource == SourceType.PLUTO) {
@@ -585,6 +609,13 @@ fun SettingsScreen(
                         ) {
                             Text(if (state.pcapActive) "Stop" else "REC", style = MaterialTheme.typography.labelSmall)
                         }
+                        IconButton(onClick = onSavePcapToDownloads) {
+                            Icon(
+                                imageVector = Icons.Filled.Download,
+                                contentDescription = "Save PCAP to Downloads",
+                                tint = RfColors.SignalGreen
+                            )
+                        }
                         IconButton(onClick = onSharePcap) {
                             Icon(
                                 imageVector = Icons.Filled.Share,
@@ -620,6 +651,13 @@ fun SettingsScreen(
                         ) {
                             Text(if (state.auditLogActive) "Stop" else "REC", style = MaterialTheme.typography.labelSmall)
                         }
+                        IconButton(onClick = onSaveAuditToDownloads) {
+                            Icon(
+                                imageVector = Icons.Filled.Download,
+                                contentDescription = "Save Audit Log to Downloads",
+                                tint = RfColors.SignalGreen
+                            )
+                        }
                         IconButton(onClick = onShareAudit) {
                             Icon(
                                 imageVector = Icons.Filled.Share,
@@ -654,6 +692,13 @@ fun SettingsScreen(
                             modifier = Modifier.testTag("toggle_wav_button")
                         ) {
                             Text(if (state.wavActive) "Stop" else "REC", style = MaterialTheme.typography.labelSmall)
+                        }
+                        IconButton(onClick = onSaveWavToDownloads) {
+                            Icon(
+                                imageVector = Icons.Filled.Download,
+                                contentDescription = "Save WAV to Downloads",
+                                tint = RfColors.SignalGreen
+                            )
                         }
                         IconButton(onClick = onShareWav) {
                             Icon(

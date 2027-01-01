@@ -24,6 +24,7 @@ import com.dedective.app.core.DectPcapReader
 import com.dedective.app.core.DectPcapWriter
 import com.dedective.app.core.DectWavWriter
 import com.dedective.app.core.DetectedUsbSdr
+import com.dedective.app.core.ExportSaver
 import com.dedective.app.core.FindingSeverity
 import com.dedective.app.core.FrameCategory
 import com.dedective.app.core.G721Decoder
@@ -41,6 +42,7 @@ import com.dedective.app.core.SecurityFinding
 import com.dedective.app.core.SourceType
 import com.dedective.app.core.UsbDeviceDiagnostic
 import com.dedective.app.core.UsbSdrDetector
+import com.dedective.app.core.VoiceAudioProcessor
 import com.dedective.app.core.WidebandChannelView
 import com.dedective.app.core.WidebandDsp
 import com.dedective.app.core.WidebandSnapshot
@@ -136,7 +138,11 @@ data class DeDectiveUiState(
     val debugLogText: String = "",
     val lastCrashText: String = "",
     val wavFileName: String = "voice.wav",
-    val wavActive: Boolean = false
+    val wavActive: Boolean = false,
+    val voiceFilterEnabled: Boolean = true,
+    val selectedSlotPair: Int? = null,
+    val ppmCalibrating: Boolean = false,
+    val ppmCalibrationStatus: String = ""
 )
 
 class DeDectiveViewModel(application: Application) : AndroidViewModel(application) {
@@ -150,6 +156,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     private val rtlTcp = RtlTcpSource()
     private val pluto = PlutoIioSource()
     private val audioTrack = DectAudioTrack()
+    private val voiceProcessor = VoiceAudioProcessor(DectAudioTrack.SAMPLE_RATE_HZ)
     private var wakeLock: PowerManager.WakeLock? = null
     private var frameSeq: Long = 0L
     private var playbackJob: Job? = null
@@ -157,6 +164,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     private var sdrJob: Job? = null
     private var sdrCleanupJob: Job? = null
     private var recoveryJob: Job? = null
+    private var ppmJob: Job? = null
     private var pcapWriter: DectPcapWriter? = null
     private var auditWriter: AuditLogWriter? = null
     private var wavWriter: DectWavWriter? = null
@@ -261,6 +269,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 plutoHost = prefs.getString("plutoHost", PlutoIioSource.DEFAULT_HOST) ?: PlutoIioSource.DEFAULT_HOST,
                 plutoPort = prefs.getString("plutoPort", PlutoIioSource.DEFAULT_PORT.toString()) ?: PlutoIioSource.DEFAULT_PORT.toString(),
                 audioVolume = prefs.getFloat("audioVolume", 0.8f).coerceIn(0f, 1f),
+                voiceFilterEnabled = prefs.getBoolean("voiceFilterEnabled", true),
                 d80Enabled = prefs.getBoolean("d80Enabled", false),
                 bfieldFormat = bf,
                 followCall = prefs.getBoolean("followCall", false),
@@ -289,6 +298,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             .putString("plutoHost", st.plutoHost)
             .putString("plutoPort", st.plutoPort)
             .putFloat("audioVolume", st.audioVolume)
+            .putBoolean("voiceFilterEnabled", st.voiceFilterEnabled)
             .putBoolean("d80Enabled", st.d80Enabled)
             .putString("bfieldFormat", st.bfieldFormat.name)
             .putBoolean("followCall", st.followCall)
@@ -372,6 +382,151 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         }
         appendAudit(if (granted) AuditSeverity.INFO else AuditSeverity.WARN, msg)
         _uiState.update { it.copy(statusMessage = msg) }
+    }
+
+    fun onUsbDeviceAttached(deviceName: String?) {
+        refreshUsbDevices()
+        val diags = _uiState.value.usbDiagnostics
+        val target = if (deviceName != null) diags.firstOrNull { it.deviceName == deviceName } else diags.firstOrNull()
+        if (target != null) {
+            appendAudit(AuditSeverity.INFO, "USB SDR attached: ${target.productName} (${target.vidPidHex})")
+            if (!target.hasPermission) {
+                requestUsbPermission(target.deviceName)
+            }
+        }
+    }
+
+    fun onUsbDeviceDetached(deviceName: String?) {
+        val wasRunning = _uiState.value.mode != CaptureMode.IDLE
+        if (wasRunning) {
+            stopCapture()
+        }
+        refreshUsbDevices()
+        val msg = "USB SDR detached (${deviceName ?: "device"})${if (wasRunning) " — capture stopped cleanly" else ""}."
+        appendAudit(AuditSeverity.WARN, msg)
+        _uiState.update { it.copy(statusMessage = msg) }
+    }
+
+    fun setVoiceFilterEnabled(enabled: Boolean) {
+        if (!enabled) voiceProcessor.reset()
+        _uiState.update { it.copy(voiceFilterEnabled = enabled) }
+        savePrefs()
+    }
+
+    fun selectSlotPair(slotPair: Int?) {
+        val normalized = slotPair?.let { it % 12 }
+        mixFrame = null
+        mixFirstIsPp = null
+        _uiState.update { it.copy(selectedSlotPair = normalized) }
+    }
+
+    fun saveExportToDownloads(fileName: String, mimeType: String): String? {
+        val src = getExportFile(fileName) ?: return null
+        val savedPath = ExportSaver.saveToDownloads(getApplication(), src, mimeType)
+        if (savedPath != null) {
+            appendAudit(AuditSeverity.INFO, "Saved export to $savedPath")
+            _uiState.update { it.copy(statusMessage = "Saved to $savedPath") }
+        }
+        return savedPath
+    }
+
+    fun autoCalibrateRtlPpm() {
+        val recv = activeReceiver
+        if (_uiState.value.mode != CaptureMode.NARROWBAND || recv == null) {
+            _uiState.update {
+                it.copy(ppmCalibrationStatus = "Tune to an active DECT channel with RTL2832U first.")
+            }
+            return
+        }
+        if (_uiState.value.ppmCalibrating) return
+
+        val origPpm = _uiState.value.rtlPpm
+        ppmJob?.cancel()
+        ppmJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    ppmCalibrating = true,
+                    ppmCalibrationStatus = "Auto-PPM: coarse sweep (-80..+80 ppm)..."
+                )
+            }
+            try {
+                var bestPpm = origPpm
+                var bestHits = 0L
+
+                // 1. Coarse sweep: -80..+80 ppm in steps of 10 ppm
+                for (ppm in -80..80 step 10) {
+                    if (!isActive || activeReceiver !== recv) break
+                    withContext(Dispatchers.IO) {
+                        rtlUsb.setFreqCorrection(ppm)
+                        rtlTcp.setFreqCorrection(ppm)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            rtlPpm = ppm,
+                            ppmCalibrationStatus = "Auto-PPM coarse: $ppm ppm (best: $bestPpm ppm, $bestHits pkts)"
+                        )
+                    }
+                    delay(60L) // settle
+                    val before = recv.totalValidPackets
+                    delay(200L)
+                    val delta = recv.totalValidPackets - before
+                    if (delta > bestHits) {
+                        bestHits = delta
+                        bestPpm = ppm
+                    }
+                }
+
+                // 2. Fine sweep around best coarse PPM (steps of 2 ppm)
+                if (bestHits > 0L && isActive && activeReceiver === recv) {
+                    val fineMin = (bestPpm - 8).coerceAtLeast(-120)
+                    val fineMax = (bestPpm + 8).coerceAtMost(120)
+                    for (ppm in fineMin..fineMax step 2) {
+                        if (!isActive || activeReceiver !== recv) break
+                        withContext(Dispatchers.IO) {
+                            rtlUsb.setFreqCorrection(ppm)
+                            rtlTcp.setFreqCorrection(ppm)
+                        }
+                        _uiState.update {
+                            it.copy(
+                                rtlPpm = ppm,
+                                ppmCalibrationStatus = "Auto-PPM fine: $ppm ppm (best: $bestPpm ppm, $bestHits pkts)"
+                            )
+                        }
+                        delay(60L)
+                        val before = recv.totalValidPackets
+                        delay(220L)
+                        val delta = recv.totalValidPackets - before
+                        if (delta > bestHits) {
+                            bestHits = delta
+                            bestPpm = ppm
+                        }
+                    }
+                }
+
+                if (bestHits > 0L) {
+                    setRtlPpm(bestPpm)
+                    val msg = "Auto-PPM locked: $bestPpm ppm ($bestHits valid DECT pkts / 220ms)"
+                    appendAudit(AuditSeverity.INFO, msg)
+                    _uiState.update {
+                        it.copy(
+                            ppmCalibrating = false,
+                            ppmCalibrationStatus = msg,
+                            statusMessage = msg
+                        )
+                    }
+                } else {
+                    setRtlPpm(origPpm)
+                    _uiState.update {
+                        it.copy(
+                            ppmCalibrating = false,
+                            ppmCalibrationStatus = "No valid DECT RCRC packets found (-80..+80 ppm). Restored $origPpm ppm."
+                        )
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(ppmCalibrating = false) }
+            }
+        }
     }
 
     fun setBand(band: DectBand) {
@@ -821,6 +976,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 val chActive = BooleanArray(bandChannels.size) { false }
                 var wfRows = emptyList<FloatArray>()
                 var currentIdx = 0
+                var hopsDone = 0
                 var hopStartMs = System.currentTimeMillis()
 
                 rtlUsb.streamReceiveLoop(bufferSizeBytes = 32_768) { buf, n ->
@@ -829,7 +985,13 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     val pDb = RtlTcpSource.measureCu8PowerDb(buf, n)
                     chPowers[currentIdx] = if (chPowers[currentIdx] <= -99f) pDb else (chPowers[currentIdx] * 0.6f + pDb * 0.4f)
 
-                    if (now - hopStartMs >= 180L) {
+                    val elapsedMs = now - hopStartMs
+                    val estFloor = if (hopsDone >= bandChannels.size) chPowers.sortedArray()[bandChannels.size / 2] else -100f
+                    val isQuiet = hopsDone >= bandChannels.size && (chPowers[currentIdx] - estFloor) < 5.0f
+                    val targetDwellMs = if (isQuiet) 45L else 140L
+
+                    if (elapsedMs >= targetDwellMs) {
+                        hopsDone++
                         val sorted = chPowers.sortedArray()
                         val noiseFloor = sorted[sorted.size / 2]
                         val views = bandChannels.mapIndexed { idx, ch ->
@@ -954,6 +1116,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             val chActive = BooleanArray(bandChannels.size) { false }
             var wfRows = emptyList<FloatArray>()
             var currentIdx = 0
+            var hopsDone = 0
             var hopStartMs = System.currentTimeMillis()
             var autoTuneTarget: Int? = null
 
@@ -963,7 +1126,13 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 val pDb = RtlTcpSource.measureCu8PowerDb(buf, n)
                 chPowers[currentIdx] = if (chPowers[currentIdx] <= -99f) pDb else (chPowers[currentIdx] * 0.6f + pDb * 0.4f)
 
-                if (now - hopStartMs >= 180L) {
+                val elapsedMs = now - hopStartMs
+                val estFloor = if (hopsDone >= bandChannels.size) chPowers.sortedArray()[bandChannels.size / 2] else -100f
+                val isQuiet = hopsDone >= bandChannels.size && (chPowers[currentIdx] - estFloor) < 5.0f
+                val targetDwellMs = if (isQuiet) 45L else 140L
+
+                if (elapsedMs >= targetDwellMs) {
+                    hopsDone++
                     val sorted = chPowers.sortedArray()
                     val noiseFloor = sorted[sorted.size / 2]
                     val views = bandChannels.mapIndexed { idx, ch ->
@@ -1073,6 +1242,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             val chActive = BooleanArray(bandChannels.size) { false }
             var wfRows = emptyList<FloatArray>()
             var currentIdx = 0
+            var hopsDone = 0
             var hopStartMs = System.currentTimeMillis()
             var autoTuneTarget: Int? = null
 
@@ -1082,7 +1252,13 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 val pDb = PlutoIioSource.measureCs8PowerDb(buf, n)
                 chPowers[currentIdx] = if (chPowers[currentIdx] <= -99f) pDb else (chPowers[currentIdx] * 0.6f + pDb * 0.4f)
 
-                if (now - hopStartMs >= 180L) {
+                val elapsedMs = now - hopStartMs
+                val estFloor = if (hopsDone >= bandChannels.size) chPowers.sortedArray()[bandChannels.size / 2] else -100f
+                val isQuiet = hopsDone >= bandChannels.size && (chPowers[currentIdx] - estFloor) < 5.0f
+                val targetDwellMs = if (isQuiet) 45L else 140L
+
+                if (elapsedMs >= targetDwellMs) {
+                    hopsDone++
                     val sorted = chPowers.sortedArray()
                     val noiseFloor = sorted[sorted.size / 2]
                     val views = bandChannels.mapIndexed { idx, ch ->
@@ -1150,6 +1326,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun stopCapture() {
+        ppmJob?.cancel()
+        ppmJob = null
         playbackJob?.cancel()
         playbackJob = null
         val prevJob = sdrJob
@@ -1278,26 +1456,39 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 }
 
                 // Mix RFP + PP into one 80-sample PCM frame and write to Android AudioTrack (+ optional WAV)
-                val pcm = pkt.pcm80
-                if (pcm != null && (_uiState.value.audioEnabled || wavWriter != null)) {
+                fun emitMixedAudio(slotNum: Int, isPpPkt: Boolean, frame: ShortArray) {
+                    val selPair = _uiState.value.selectedSlotPair
+                    if (selPair != null && (slotNum % 12) != selPair) return
+                    if (!_uiState.value.audioEnabled && wavWriter == null) return
                     val first = mixFrame
                     val firstPp = mixFirstIsPp
-                    if (first == null) {
-                        mixFrame = pcm
-                        mixFirstIsPp = pkt.isPp
-                    } else if (firstPp != pkt.isPp) {
-                        val mixed = G721Decoder.mixPcm(first, pcm)
-                        if (_uiState.value.audioEnabled) audioTrack.writePcm(mixed)
-                        runCatching { wavWriter?.writePcm(mixed) }
-                        liveAudioFrames++
+                    val outFrame: ShortArray? = if (first == null) {
+                        mixFrame = frame
+                        mixFirstIsPp = isPpPkt
+                        null
+                    } else if (firstPp != isPpPkt) {
                         mixFrame = null
                         mixFirstIsPp = null
+                        G721Decoder.mixPcm(first, frame)
                     } else {
-                        if (_uiState.value.audioEnabled) audioTrack.writePcm(first)
-                        runCatching { wavWriter?.writePcm(first) }
-                        liveAudioFrames++
-                        mixFrame = pcm
+                        mixFrame = frame
+                        first
                     }
+                    if (outFrame != null) {
+                        val processed = if (_uiState.value.voiceFilterEnabled) {
+                            voiceProcessor.process(outFrame)
+                        } else {
+                            outFrame
+                        }
+                        if (_uiState.value.audioEnabled) audioTrack.writePcm(processed)
+                        runCatching { wavWriter?.writePcm(processed) }
+                        liveAudioFrames++
+                    }
+                }
+
+                val pcm = pkt.pcm80
+                if (pcm != null) {
+                    emitMixedAudio(pkt.slot, pkt.isPp, pcm)
                 }
 
                 if (livePktCount % 10L == 0L || livePktCount <= 5L) {
@@ -1364,22 +1555,33 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
             },
-            onComfortPcm = { isPp, pcm ->
-                if (_uiState.value.audioEnabled) {
+            onComfortPcm = { slotNum, isPp, pcm ->
+                val selPair = _uiState.value.selectedSlotPair
+                if (selPair != null && (slotNum % 12) != selPair) return@DectPacketReceiver
+                if (_uiState.value.audioEnabled || wavWriter != null) {
                     val first = mixFrame
                     val firstPp = mixFirstIsPp
-                    if (first == null) {
+                    val outFrame: ShortArray? = if (first == null) {
                         mixFrame = pcm
                         mixFirstIsPp = isPp
+                        null
                     } else if (firstPp != isPp) {
-                        audioTrack.writePcm(G721Decoder.mixPcm(first, pcm))
-                        liveAudioFrames++
                         mixFrame = null
                         mixFirstIsPp = null
+                        G721Decoder.mixPcm(first, pcm)
                     } else {
-                        audioTrack.writePcm(first)
-                        liveAudioFrames++
                         mixFrame = pcm
+                        first
+                    }
+                    if (outFrame != null) {
+                        val processed = if (_uiState.value.voiceFilterEnabled) {
+                            voiceProcessor.process(outFrame)
+                        } else {
+                            outFrame
+                        }
+                        if (_uiState.value.audioEnabled) audioTrack.writePcm(processed)
+                        runCatching { wavWriter?.writePcm(processed) }
+                        liveAudioFrames++
                     }
                 }
             }
@@ -2582,6 +2784,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        ppmJob?.cancel()
         recoveryJob?.cancel()
         playbackJob?.cancel()
         audioJob?.cancel()

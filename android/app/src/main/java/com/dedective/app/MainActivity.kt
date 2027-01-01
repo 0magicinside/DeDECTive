@@ -145,19 +145,32 @@ private fun DeDectiveApp(
     DisposableEffect(context) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
-                if (intent?.action != UsbSdrDetector.ACTION_USB_PERMISSION) return
                 val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                    intent?.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
                 } else {
                     @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    intent?.getParcelableExtra(UsbManager.EXTRA_DEVICE)
                 }
-                val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                viewModel.onUsbPermissionResult(device?.productName ?: device?.deviceName, granted)
+                when (intent?.action) {
+                    UsbSdrDetector.ACTION_USB_PERMISSION -> {
+                        val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                        viewModel.onUsbPermissionResult(device?.productName ?: device?.deviceName, granted)
+                    }
+                    UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                        viewModel.onUsbDeviceAttached(device?.deviceName)
+                    }
+                    UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                        viewModel.onUsbDeviceDetached(device?.productName ?: device?.deviceName)
+                    }
+                }
             }
         }
-        val filter = IntentFilter(UsbSdrDetector.ACTION_USB_PERMISSION)
-        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        val filter = IntentFilter().apply {
+            addAction(UsbSdrDetector.ACTION_USB_PERMISSION)
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
+        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
         onDispose {
             runCatching { context.unregisterReceiver(receiver) }
         }
@@ -175,6 +188,15 @@ private fun DeDectiveApp(
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(intent, "Share ${file.name}"))
+    }
+
+    fun saveToDownloads(fileName: String, mimeType: String) {
+        val saved = viewModel.saveExportToDownloads(fileName, mimeType)
+        if (saved != null) {
+            Toast.makeText(context, "Saved to $saved", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "No exported file yet. Tap REC first.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     // Back gesture from secondary tabs returns to Scanner
@@ -328,6 +350,9 @@ private fun DeDectiveApp(
                         onAudioEnabledChange = viewModel::setAudioEnabled,
                         onAudioMutedChange = viewModel::setAudioMuted,
                         onAudioVolumeChange = viewModel::setAudioVolume,
+                        onVoiceFilterChange = viewModel::setVoiceFilterEnabled,
+                        onSelectSlotPair = viewModel::selectSlotPair,
+                        onAutoCalibratePpm = viewModel::autoCalibrateRtlPpm,
                         onPlayPcapAudio = viewModel::playPcapAudio,
                         onStopPcapAudio = viewModel::stopPcapAudio,
                         onFollowCallChange = viewModel::setFollowCall,
@@ -383,6 +408,7 @@ private fun DeDectiveApp(
                         onRtlTcpHostChange = viewModel::setRtlTcpHost,
                         onRtlTcpPortChange = viewModel::setRtlTcpPort,
                         onRtlPpmChange = viewModel::setRtlPpm,
+                        onAutoCalibratePpm = viewModel::autoCalibrateRtlPpm,
                         onPlutoHostChange = viewModel::setPlutoHost,
                         onPlutoPortChange = viewModel::setPlutoPort,
                         onIqFormatChange = viewModel::setIqFormat,
@@ -402,15 +428,24 @@ private fun DeDectiveApp(
                         onSharePcap = {
                             shareFile(viewModel.getExportFile(state.pcapFileName), "application/vnd.tcpdump.pcap")
                         },
+                        onSavePcapToDownloads = {
+                            saveToDownloads(state.pcapFileName, "application/vnd.tcpdump.pcap")
+                        },
                         onAuditFileNameChange = viewModel::updateAuditFileName,
                         onToggleAudit = viewModel::toggleAuditLog,
                         onShareAudit = {
                             shareFile(viewModel.getExportFile(state.auditLogFileName), "text/plain")
                         },
+                        onSaveAuditToDownloads = {
+                            saveToDownloads(state.auditLogFileName, "text/plain")
+                        },
                         onWavFileNameChange = viewModel::updateWavFileName,
                         onToggleWav = viewModel::toggleWavRecording,
                         onShareWav = {
                             shareFile(viewModel.getExportFile(state.wavFileName), "audio/wav")
+                        },
+                        onSaveWavToDownloads = {
+                            saveToDownloads(state.wavFileName, "audio/wav")
                         },
                         onRefreshDebugLogs = viewModel::refreshDebugLogs,
                         onCopyDebugLogs = {
