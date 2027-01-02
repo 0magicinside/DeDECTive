@@ -53,6 +53,8 @@ import androidx.compose.ui.unit.dp
 import com.dedective.app.R
 import com.dedective.app.core.CaptureMode
 import com.dedective.app.core.DectConstants
+import com.dedective.app.core.RtlTcpSource
+import com.dedective.app.core.SourceType
 import com.dedective.app.core.WidebandChannelView
 import com.dedective.app.ui.DeDectiveUiState
 import com.dedective.app.ui.components.FftSpectrumPlot
@@ -205,6 +207,21 @@ private fun ScannerControlCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val activeSrMsps = when {
+                    state.selectedSource == SourceType.RTL_SDR ||
+                        (state.selectedSource == SourceType.AUTO &&
+                            state.connectedSdrs.any { it.sourceType == com.dedective.app.core.SourceType.RTL_SDR } &&
+                            state.connectedSdrs.none { it.sourceType == com.dedective.app.core.SourceType.HACKRF }) ->
+                        com.dedective.app.core.RtlTcpSource.RTL_DECT_SAMPLE_RATE / 1e6
+                    state.selectedSource == com.dedective.app.core.SourceType.PLUTO ||
+                        (state.selectedSource == com.dedective.app.core.SourceType.AUTO &&
+                            state.connectedSdrs.any { it.sourceType == com.dedective.app.core.SourceType.PLUTO } &&
+                            state.connectedSdrs.none { it.sourceType == com.dedective.app.core.SourceType.HACKRF }) ||
+                        state.mode == CaptureMode.NARROWBAND ->
+                        DectConstants.SAMPLE_RATE / 1e6
+                    else ->
+                        DectConstants.WIDEBAND_SAMPLE_RATE / 1e6
+                }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "${state.activeBand.displayName} • ${"%.3f".format(state.activeBand.centerFreqMhz())} MHz",
@@ -213,7 +230,7 @@ private fun ScannerControlCard(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "SR ${"%.3f".format(DectConstants.WIDEBAND_SAMPLE_RATE / 1e6)} Msps • ${state.mode.name} • Floor ${"%.1f".format(state.snapshot.noiseFloorDb)} dB",
+                        text = "SR ${"%.3f".format(activeSrMsps)} Msps • ${state.mode.name} • Floor ${"%.1f".format(state.snapshot.noiseFloorDb)} dB",
                         style = MaterialTheme.typography.labelSmall,
                         color = RfColors.Cyan
                     )

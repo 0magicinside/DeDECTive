@@ -24,10 +24,13 @@ import com.dedective.app.core.DectPcapReader
 import com.dedective.app.core.DectPcapWriter
 import com.dedective.app.core.DectWavWriter
 import com.dedective.app.core.DetectedUsbSdr
+import com.dedective.app.core.Dsc2Decryptor
+import com.dedective.app.core.DscCipher
 import com.dedective.app.core.ExportSaver
 import com.dedective.app.core.FindingSeverity
 import com.dedective.app.core.FrameCategory
 import com.dedective.app.core.G721Decoder
+import com.dedective.app.core.G722Decoder
 import com.dedective.app.core.HackRfUsbSource
 import com.dedective.app.core.IqSampleFormat
 import com.dedective.app.core.NativeCryptoAttack
@@ -174,8 +177,24 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     @Volatile private var activeIsUsb: Boolean = false
     private var mixAccumFrame: ShortArray? = null
     private var mixSlotMask: Int = 0
-    private var followLastTimedOutChannel: Int = -1
-    private var followLastTimedOutAtMs: Long = 0L
+    private val followCooldownLock = Any()
+    private val followCooldownUntilMs = HashMap<Int, Long>()
+
+    private fun recordFollowCooldown(channelIndex: Int, nowMs: Long, durationMs: Long) {
+        synchronized(followCooldownLock) {
+            followCooldownUntilMs[channelIndex] = nowMs + durationMs
+        }
+    }
+
+    private fun snapshotFollowCooldowns(): Map<Int, Long> = synchronized(followCooldownLock) {
+        HashMap(followCooldownUntilMs)
+    }
+
+    private fun clearFollowCooldowns() {
+        synchronized(followCooldownLock) {
+            followCooldownUntilMs.clear()
+        }
+    }
 
     private fun resetAudioMixer() {
         mixAccumFrame = null
@@ -206,8 +225,16 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     companion object {
-        private const val FOLLOW_TIMEOUT_MS = 3_000L
-        private const val FOLLOW_COOLDOWN_MS = 2_000L
+        private const val FOLLOW_VOICE_TIMEOUT_MS = 2_500L
+        private const val FOLLOW_IDLE_BEACON_DWELL_MS = 1_800L
+        private const val FOLLOW_VOICE_COOLDOWN_MS = 2_500L
+        private const val FOLLOW_IDLE_COOLDOWN_MS = 8_000L
+
+        internal fun computeHoppingNoiseFloor(chPowers: FloatArray): Float {
+            val measured = chPowers.filter { it > -99f }.sorted()
+            if (measured.isEmpty()) return -60f
+            return measured[measured.size / 4]
+        }
 
         internal fun buildHoppingSpectrumRow(
             band: DectBand,
@@ -215,15 +242,16 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             noiseFloor: Float
         ): FloatArray {
             val bins = DectConstants.FFT_PLOT_BINS
-            val row = FloatArray(bins) { noiseFloor.coerceIn(-40f, 35f) - 4f }
+            val row = FloatArray(bins) { noiseFloor.coerceIn(-80f, 35f) - 4f }
             val center = band.centerFreqHz().toDouble()
             val bw = DectConstants.WIDEBAND_SAMPLE_RATE.toDouble()
             val channels = band.channels()
             for (i in channels.indices) {
                 if (i >= chPowers.size) break
+                val v = chPowers[i]
+                if (v <= -99f) continue
                 val norm = 0.5 + (channels[i].freqHz.toDouble() - center) / bw
                 val bin = kotlin.math.round(norm * bins).toInt().coerceIn(0, bins - 1)
-                val v = chPowers[i]
                 row[bin] = maxOf(row[bin], v)
                 if (bin > 0) row[bin - 1] = maxOf(row[bin - 1], v - 5f)
                 if (bin + 1 < bins) row[bin + 1] = maxOf(row[bin + 1], v - 5f)
@@ -236,16 +264,20 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         internal fun pickFollowChannel(
             snapshot: WidebandSnapshot,
             nowMs: Long,
-            lastTimedOutChannel: Int,
-            lastTimedOutAtMs: Long
+            cooldownUntilMs: Map<Int, Long>
         ): Int? {
             if (!snapshot.ready || snapshot.channels.isEmpty()) return null
-            val inCooldown = lastTimedOutChannel >= 0 && (nowMs - lastTimedOutAtMs) < FOLLOW_COOLDOWN_MS
 
-            val voiceIdx = snapshot.channels.indexOfFirst { ch ->
-                ch.voiceDetected && !(inCooldown && snapshot.channels.indexOf(ch) == lastTimedOutChannel)
+            var bestVoiceIdx = -1
+            var bestVoiceRelDb = Float.NEGATIVE_INFINITY
+            snapshot.channels.forEachIndexed { idx, ch ->
+                val inCooldown = nowMs < (cooldownUntilMs[idx] ?: 0L)
+                if (ch.voiceDetected && !inCooldown && ch.relativePowerDb > bestVoiceRelDb) {
+                    bestVoiceRelDb = ch.relativePowerDb
+                    bestVoiceIdx = idx
+                }
             }
-            if (voiceIdx >= 0) return voiceIdx
+            if (bestVoiceIdx >= 0) return bestVoiceIdx
 
             val anyVoiceIdx = snapshot.channels.indexOfFirst { it.voiceDetected }
             if (anyVoiceIdx >= 0) return anyVoiceIdx
@@ -254,7 +286,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             var bestRelDb = Float.NEGATIVE_INFINITY
             snapshot.channels.forEachIndexed { idx, ch ->
                 if (!ch.active) return@forEachIndexed
-                if (inCooldown && idx == lastTimedOutChannel) return@forEachIndexed
+                if (nowMs < (cooldownUntilMs[idx] ?: 0L)) return@forEachIndexed
                 if (ch.relativePowerDb > bestRelDb) {
                     bestRelDb = ch.relativePowerDb
                     bestIdx = idx
@@ -284,6 +316,9 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         val src = runCatching { SourceType.valueOf(srcName) }.getOrDefault(SourceType.AUTO)
         val bfName = prefs.getString("bfieldFormat", BFieldFormat.UNPROTECTED.name) ?: BFieldFormat.UNPROTECTED.name
         val bf = runCatching { BFieldFormat.valueOf(bfName) }.getOrDefault(BFieldFormat.UNPROTECTED)
+        val savedAudioEnabled = prefs.getBoolean("audioEnabled", true)
+        val savedAudioVolume = prefs.getFloat("audioVolume", 0.8f).coerceIn(0f, 1f)
+        audioTrack.applyGain(savedAudioEnabled, false, savedAudioVolume)
         _uiState.update { st ->
             st.copy(
                 activeBand = band,
@@ -298,7 +333,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 rtlTcpPort = prefs.getString("rtlTcpPort", "1234") ?: "1234",
                 plutoHost = prefs.getString("plutoHost", PlutoIioSource.DEFAULT_HOST) ?: PlutoIioSource.DEFAULT_HOST,
                 plutoPort = prefs.getString("plutoPort", PlutoIioSource.DEFAULT_PORT.toString()) ?: PlutoIioSource.DEFAULT_PORT.toString(),
-                audioVolume = prefs.getFloat("audioVolume", 0.8f).coerceIn(0f, 1f),
+                audioEnabled = savedAudioEnabled,
+                audioVolume = savedAudioVolume,
                 voiceFilterEnabled = prefs.getBoolean("voiceFilterEnabled", true),
                 d80Enabled = prefs.getBoolean("d80Enabled", false),
                 bfieldFormat = bf,
@@ -327,6 +363,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             .putString("rtlTcpPort", st.rtlTcpPort)
             .putString("plutoHost", st.plutoHost)
             .putString("plutoPort", st.plutoPort)
+            .putBoolean("audioEnabled", st.audioEnabled)
             .putFloat("audioVolume", st.audioVolume)
             .putBoolean("voiceFilterEnabled", st.voiceFilterEnabled)
             .putBoolean("d80Enabled", st.d80Enabled)
@@ -838,11 +875,67 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(iqFormat = format) }
     }
 
+    private fun buildHoppingChannelViews(
+        bandChannels: List<com.dedective.app.core.DectChannel>,
+        chPowers: FloatArray,
+        chActive: BooleanArray,
+        noiseFloor: Float,
+        measuredCount: Int
+    ): List<WidebandChannelView> = bandChannels.mapIndexed { idx, ch ->
+        val p = chPowers[idx]
+        val visited = p > -99f
+        val rel = if (visited) p - noiseFloor else 0f
+        if (!visited || measuredCount < 4) {
+            chActive[idx] = false
+        } else {
+            chActive[idx] = if (chActive[idx]) rel >= 4.0f else rel >= 7.0f
+        }
+        WidebandChannelView(
+            channelNumber = ch.number,
+            freqHz = ch.freqHz,
+            smoothedPowerDb = if (visited) p else noiseFloor,
+            relativePowerDb = rel,
+            active = chActive[idx]
+        )
+    }
+
+    private fun buildHoppingSlotGrid(
+        views: List<WidebandChannelView>,
+        prevSlots: List<ByteArray>
+    ): List<ByteArray> = List(views.size) { chIdx ->
+        val prevRow = prevSlots.getOrNull(chIdx)
+        ByteArray(DectConstants.DECT_SLOT_COUNT) { slotIdx ->
+            if (!views[chIdx].active) {
+                0
+            } else {
+                val prevVal = prevRow?.getOrNull(slotIdx) ?: 0
+                if (prevVal >= 2) prevVal
+                else if (slotIdx == 0 || slotIdx == 12) 1
+                else 0
+            }
+        }
+    }
+
     fun startWidebandScan() {
-        stopCapture()
-        acquireWakeLock()
+        clearFollowCooldowns()
+        startWidebandScanInternal(fromFollowHop = false)
+    }
+
+    private fun startWidebandScanInternal(fromFollowHop: Boolean) {
+        val prevJob = stopHardwareStreams(stopPcapPlayback = !fromFollowHop)
         val sdrs = UsbSdrDetector.scanConnectedSdrs(getApplication())
         _uiState.update { it.copy(connectedSdrs = sdrs) }
+
+        if (_uiState.value.selectedSource == SourceType.SDRPLAY) {
+            releaseWakeLock()
+            _uiState.update {
+                it.copy(
+                    lastError = "SDRplay RSP requires SDRplay's proprietary desktop sdrplay_api daemon (not available on Android). Select Auto, RTL2832U / E4000, HackRF One, or PlutoSDR.",
+                    mode = CaptureMode.IDLE
+                )
+            }
+            return
+        }
 
         val hackRfConnected = sdrs.any { it.sourceType == SourceType.HACKRF }
         val rtlUsbConnected = sdrs.any { it.sourceType == SourceType.RTL_SDR }
@@ -853,24 +946,27 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             (_uiState.value.selectedSource == SourceType.AUTO && !hackRfConnected && rtlUsbConnected)
 
         if (usePluto) {
+            acquireWakeLock()
             activeIsRtl = false
             activeIsUsb = plutoUsbConnected
-            startPlutoHoppingScan()
+            startPlutoHoppingScan(prevJob)
             return
         }
         if (useRtlTcp) {
+            acquireWakeLock()
             activeIsRtl = true
             if (rtlUsbConnected) {
                 activeIsUsb = true
-                startRtlUsbHoppingScan()
+                startRtlUsbHoppingScan(prevJob)
             } else {
                 activeIsUsb = false
-                startRtlTcpHoppingScan()
+                startRtlTcpHoppingScan(prevJob)
             }
             return
         }
 
         if (!hackRfConnected) {
+            releaseWakeLock()
             _uiState.update {
                 it.copy(
                     lastError = "No HackRF One detected via USB OTG. Connect a HackRF One, select RTL2832U / E4000 or PlutoSDR in Settings, or use \"Load IQ File\" / \"Open PCAP\".",
@@ -880,40 +976,62 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
+        acquireWakeLock()
         activeIsRtl = false
         activeIsUsb = true
         val band = _uiState.value.activeBand
         val centerFreq = band.centerFreqHz()
         val state = _uiState.value
-
-        if (!hackRf.openFirstHackRf()) {
-            _uiState.update { it.copy(lastError = hackRf.lastError, mode = CaptureMode.IDLE) }
-            return
-        }
-        val configured = hackRf.setSampleRate(DectConstants.WIDEBAND_SAMPLE_RATE) &&
-            hackRf.setFrequency(centerFreq) &&
-            hackRf.setLnaGain(state.lnaGain) &&
-            hackRf.setVgaGain(state.vgaGain) &&
-            hackRf.setAmpEnable(state.ampEnabled)
-
-        if (!configured) {
-            val err = hackRf.lastError ?: "Failed to configure HackRF parameters."
-            hackRf.close()
-            _uiState.update { it.copy(lastError = err, mode = CaptureMode.IDLE) }
-            return
-        }
+        val pendingCleanup = sdrCleanupJob
 
         dsp.reset()
         _uiState.update {
             it.copy(
                 mode = CaptureMode.WIDEBAND,
                 lastError = null,
-                statusMessage = "HackRF One streaming ${band.shortName} @ ${"%.3f".format(centerFreq / 1e6)} MHz (FW: ${hackRf.firmwareVersion})"
+                statusMessage = "Opening HackRF One @ ${"%.3f".format(centerFreq / 1e6)} MHz..."
             )
         }
-        appendAudit(AuditSeverity.INFO, "HackRF One wideband RX started: ${band.displayName} (FW ${hackRf.firmwareVersion})")
 
         sdrJob = viewModelScope.launch {
+            val myJob = coroutineContext[Job]
+            pendingCleanup?.join()
+            prevJob?.join()
+
+            if (!hackRf.openFirstHackRf()) {
+                if (sdrJob === myJob) {
+                    sdrJob = null
+                    releaseWakeLock()
+                    _uiState.update { it.copy(lastError = hackRf.lastError, mode = CaptureMode.IDLE) }
+                }
+                return@launch
+            }
+            val configured = hackRf.setSampleRate(DectConstants.WIDEBAND_SAMPLE_RATE) &&
+                hackRf.setFrequency(centerFreq) &&
+                hackRf.setLnaGain(state.lnaGain) &&
+                hackRf.setVgaGain(state.vgaGain) &&
+                hackRf.setAmpEnable(state.ampEnabled)
+
+            if (!configured) {
+                val err = hackRf.lastError ?: "Failed to configure HackRF parameters."
+                hackRf.close()
+                if (sdrJob === myJob) {
+                    sdrJob = null
+                    releaseWakeLock()
+                    _uiState.update { it.copy(lastError = err, mode = CaptureMode.IDLE) }
+                }
+                return@launch
+            }
+
+            _uiState.update {
+                it.copy(
+                    mode = CaptureMode.WIDEBAND,
+                    lastError = null,
+                    statusMessage = "HackRF One streaming ${band.shortName} @ ${"%.3f".format(centerFreq / 1e6)} MHz (FW: ${hackRf.firmwareVersion})"
+                )
+            }
+            appendAudit(AuditSeverity.INFO, "HackRF One wideband RX started: ${band.displayName} (FW ${hackRf.firmwareVersion})")
+
             var prevWaterfall: List<FloatArray> = emptyList()
             var lastUiUpdateMs = 0L
             var autoTuneTarget: Int? = null
@@ -938,8 +1056,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     val candidate = pickFollowChannel(
                         snapshot = snap,
                         nowMs = now,
-                        lastTimedOutChannel = followLastTimedOutChannel,
-                        lastTimedOutAtMs = followLastTimedOutAtMs
+                        cooldownUntilMs = snapshotFollowCooldowns()
                     )
                     if (candidate != null) {
                         autoTuneTarget = candidate
@@ -950,24 +1067,28 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             val err = hackRf.lastError
             hackRf.close()
             val targetIdx = autoTuneTarget
-            if (targetIdx != null && _uiState.value.followCall) {
+            if (targetIdx != null && _uiState.value.followCall && sdrJob === myJob) {
                 val chNum = _uiState.value.activeBand.channels().getOrNull(targetIdx)?.number ?: targetIdx
                 appendAudit(AuditSeverity.INFO, "Follow call: auto-tuning to Ch $chNum")
                 sdrJob = null
-                tuneChannel(targetIdx)
+                tuneChannelInternal(targetIdx, fromFollowHop = true)
                 return@launch
             }
-            _uiState.update {
-                it.copy(
-                    mode = CaptureMode.IDLE,
-                    lastError = err,
-                    statusMessage = if (err == null) "HackRF wideband scan stopped" else err
-                )
+            if (sdrJob === myJob) {
+                sdrJob = null
+                releaseWakeLock()
+                _uiState.update {
+                    it.copy(
+                        mode = CaptureMode.IDLE,
+                        lastError = err,
+                        statusMessage = if (err == null) "HackRF wideband scan stopped" else err
+                    )
+                }
             }
         }
     }
 
-    private fun startRtlUsbHoppingScan() {
+    private fun startRtlUsbHoppingScan(prevJob: Job?) {
         val state = _uiState.value
         val band = state.activeBand
         val bandChannels = band.channels()
@@ -982,14 +1103,20 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
         val pendingCleanup = sdrCleanupJob
         sdrJob = viewModelScope.launch {
+            val myJob = coroutineContext[Job]
             pendingCleanup?.join()
+            prevJob?.join()
             val opened = withContext(Dispatchers.IO) { rtlUsb.openFirstRtlSdr() }
             if (!opened) {
-                _uiState.update {
-                    it.copy(
-                        mode = CaptureMode.IDLE,
-                        lastError = rtlUsb.lastError
-                    )
+                if (sdrJob === myJob) {
+                    sdrJob = null
+                    releaseWakeLock()
+                    _uiState.update {
+                        it.copy(
+                            mode = CaptureMode.IDLE,
+                            lastError = rtlUsb.lastError
+                        )
+                    }
                 }
                 return@launch
             }
@@ -1039,27 +1166,18 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     if (pDb > hopPeakDb) hopPeakDb = pDb
 
                     val elapsedMs = now - hopStartMs
-                    val estFloor = if (hopsDone >= bandChannels.size) chPowers.sortedArray()[bandChannels.size / 2] else -100f
+                    val estFloor = if (hopsDone >= 4) computeHoppingNoiseFloor(chPowers) else -100f
                     val prevOrCur = maxOf(chPowers[currentIdx], hopPeakDb)
-                    val isQuiet = hopsDone >= bandChannels.size && (prevOrCur - estFloor) < 5.0f
+                    val isQuiet = hopsDone >= 4 && (prevOrCur - estFloor) < 5.0f
                     val targetDwellMs = if (isQuiet) 55L else 140L
 
                     if (elapsedMs >= targetDwellMs && buffersOnHop >= 3) {
                         chPowers[currentIdx] = if (chPowers[currentIdx] <= -99f) hopPeakDb else (chPowers[currentIdx] * 0.45f + hopPeakDb * 0.55f)
                         hopsDone++
-                        val sorted = chPowers.sortedArray()
-                        val noiseFloor = sorted[sorted.size / 2]
-                        val views = bandChannels.mapIndexed { idx, ch ->
-                            val rel = chPowers[idx] - noiseFloor
-                            chActive[idx] = if (chActive[idx]) rel >= 4.0f else rel >= 7.0f
-                            WidebandChannelView(
-                                channelNumber = ch.number,
-                                freqHz = ch.freqHz,
-                                smoothedPowerDb = chPowers[idx],
-                                relativePowerDb = rel,
-                                active = chActive[idx]
-                            )
-                        }
+                        val measuredCount = chPowers.count { it > -99f }
+                        val noiseFloor = computeHoppingNoiseFloor(chPowers)
+                        val views = buildHoppingChannelViews(bandChannels, chPowers, chActive, noiseFloor, measuredCount)
+                        val slotGrid = buildHoppingSlotGrid(views, _uiState.value.snapshot.slotState)
                         val specRow = buildHoppingSpectrumRow(band, chPowers, noiseFloor)
                         wfRows = (listOf(specRow) + wfRows).take(64)
                         val snap = WidebandSnapshot(
@@ -1068,17 +1186,17 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                             noiseFloorDb = noiseFloor,
                             fftDb = specRow,
                             waterfallRows = wfRows,
+                            slotState = slotGrid,
                             channels = views,
                             sourceLabel = "RTL2832U ($tunerInfo, USB)"
                         )
                         _uiState.update { it.copy(snapshot = snap) }
 
-                        if (_uiState.value.followCall && autoTuneTarget == null) {
+                        if (_uiState.value.followCall && autoTuneTarget == null && hopsDone >= bandChannels.size) {
                             val candidate = pickFollowChannel(
                                 snapshot = snap,
                                 nowMs = now,
-                                lastTimedOutChannel = followLastTimedOutChannel,
-                                lastTimedOutAtMs = followLastTimedOutAtMs
+                                cooldownUntilMs = snapshotFollowCooldowns()
                             )
                             if (candidate != null) {
                                 autoTuneTarget = candidate
@@ -1102,24 +1220,28 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
             val err = rtlUsb.lastError
             val targetIdx = autoTuneTarget
-            if (targetIdx != null && _uiState.value.followCall) {
+            if (targetIdx != null && _uiState.value.followCall && sdrJob === myJob) {
                 val chNum = bandChannels.getOrNull(targetIdx)?.number ?: targetIdx
                 appendAudit(AuditSeverity.INFO, "Follow call: auto-tuning RTL2832U (USB) to Ch $chNum")
                 sdrJob = null
-                tuneChannel(targetIdx)
+                tuneChannelInternal(targetIdx, fromFollowHop = true)
                 return@launch
             }
-            _uiState.update {
-                it.copy(
-                    mode = CaptureMode.IDLE,
-                    lastError = err,
-                    statusMessage = if (err == null) "RTL2832U USB scan stopped" else err
-                )
+            if (sdrJob === myJob) {
+                sdrJob = null
+                releaseWakeLock()
+                _uiState.update {
+                    it.copy(
+                        mode = CaptureMode.IDLE,
+                        lastError = err,
+                        statusMessage = if (err == null) "RTL2832U USB scan stopped" else err
+                    )
+                }
             }
         }
     }
 
-    private fun startRtlTcpHoppingScan() {
+    private fun startRtlTcpHoppingScan(prevJob: Job?) {
         val state = _uiState.value
         val band = state.activeBand
         val bandChannels = band.channels()
@@ -1134,13 +1256,21 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
 
+        val pendingCleanup = sdrCleanupJob
         sdrJob = viewModelScope.launch {
+            val myJob = coroutineContext[Job]
+            pendingCleanup?.join()
+            prevJob?.join()
             if (!rtlTcp.connect(host, port)) {
-                _uiState.update {
-                    it.copy(
-                        mode = CaptureMode.IDLE,
-                        lastError = rtlTcp.lastError
-                    )
+                if (sdrJob === myJob) {
+                    sdrJob = null
+                    releaseWakeLock()
+                    _uiState.update {
+                        it.copy(
+                            mode = CaptureMode.IDLE,
+                            lastError = rtlTcp.lastError
+                        )
+                    }
                 }
                 return@launch
             }
@@ -1192,27 +1322,18 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 if (pDb > hopPeakDb) hopPeakDb = pDb
 
                 val elapsedMs = now - hopStartMs
-                val estFloor = if (hopsDone >= bandChannels.size) chPowers.sortedArray()[bandChannels.size / 2] else -100f
+                val estFloor = if (hopsDone >= 4) computeHoppingNoiseFloor(chPowers) else -100f
                 val prevOrCur = maxOf(chPowers[currentIdx], hopPeakDb)
-                val isQuiet = hopsDone >= bandChannels.size && (prevOrCur - estFloor) < 5.0f
+                val isQuiet = hopsDone >= 4 && (prevOrCur - estFloor) < 5.0f
                 val targetDwellMs = if (isQuiet) 55L else 140L
 
                 if (elapsedMs >= targetDwellMs && buffersOnHop >= 3) {
                     chPowers[currentIdx] = if (chPowers[currentIdx] <= -99f) hopPeakDb else (chPowers[currentIdx] * 0.45f + hopPeakDb * 0.55f)
                     hopsDone++
-                    val sorted = chPowers.sortedArray()
-                    val noiseFloor = sorted[sorted.size / 2]
-                    val views = bandChannels.mapIndexed { idx, ch ->
-                        val rel = chPowers[idx] - noiseFloor
-                        chActive[idx] = if (chActive[idx]) rel >= 4.0f else rel >= 7.0f
-                        WidebandChannelView(
-                            channelNumber = ch.number,
-                            freqHz = ch.freqHz,
-                            smoothedPowerDb = chPowers[idx],
-                            relativePowerDb = rel,
-                            active = chActive[idx]
-                        )
-                    }
+                    val measuredCount = chPowers.count { it > -99f }
+                    val noiseFloor = computeHoppingNoiseFloor(chPowers)
+                    val views = buildHoppingChannelViews(bandChannels, chPowers, chActive, noiseFloor, measuredCount)
+                    val slotGrid = buildHoppingSlotGrid(views, _uiState.value.snapshot.slotState)
                     val specRow = buildHoppingSpectrumRow(band, chPowers, noiseFloor)
                     wfRows = (listOf(specRow) + wfRows).take(64)
                     val snap = WidebandSnapshot(
@@ -1221,17 +1342,17 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                         noiseFloorDb = noiseFloor,
                         fftDb = specRow,
                         waterfallRows = wfRows,
+                        slotState = slotGrid,
                         channels = views,
                         sourceLabel = "RTL2832U ($tunerInfo)"
                     )
                     _uiState.update { it.copy(snapshot = snap) }
 
-                    if (_uiState.value.followCall && autoTuneTarget == null) {
+                    if (_uiState.value.followCall && autoTuneTarget == null && hopsDone >= bandChannels.size) {
                         val candidate = pickFollowChannel(
                             snapshot = snap,
                             nowMs = now,
-                            lastTimedOutChannel = followLastTimedOutChannel,
-                            lastTimedOutAtMs = followLastTimedOutAtMs
+                            cooldownUntilMs = snapshotFollowCooldowns()
                         )
                         if (candidate != null) {
                             autoTuneTarget = candidate
@@ -1251,24 +1372,28 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             val err = rtlTcp.lastError
             rtlTcp.close()
             val targetIdx = autoTuneTarget
-            if (targetIdx != null && _uiState.value.followCall) {
+            if (targetIdx != null && _uiState.value.followCall && sdrJob === myJob) {
                 val chNum = bandChannels.getOrNull(targetIdx)?.number ?: targetIdx
                 appendAudit(AuditSeverity.INFO, "Follow call: auto-tuning RTL2832U to Ch $chNum")
                 sdrJob = null
-                tuneChannel(targetIdx)
+                tuneChannelInternal(targetIdx, fromFollowHop = true)
                 return@launch
             }
-            _uiState.update {
-                it.copy(
-                    mode = CaptureMode.IDLE,
-                    lastError = err,
-                    statusMessage = if (err == null) "RTL-TCP scan stopped" else err
-                )
+            if (sdrJob === myJob) {
+                sdrJob = null
+                releaseWakeLock()
+                _uiState.update {
+                    it.copy(
+                        mode = CaptureMode.IDLE,
+                        lastError = err,
+                        statusMessage = if (err == null) "RTL-TCP scan stopped" else err
+                    )
+                }
             }
         }
     }
 
-    private fun startPlutoHoppingScan() {
+    private fun startPlutoHoppingScan(prevJob: Job?) {
         val state = _uiState.value
         val band = state.activeBand
         val bandChannels = band.channels()
@@ -1283,13 +1408,21 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
 
+        val pendingCleanup = sdrCleanupJob
         sdrJob = viewModelScope.launch {
+            val myJob = coroutineContext[Job]
+            pendingCleanup?.join()
+            prevJob?.join()
             if (!pluto.connect(host, port)) {
-                _uiState.update {
-                    it.copy(
-                        mode = CaptureMode.IDLE,
-                        lastError = pluto.lastError
-                    )
+                if (sdrJob === myJob) {
+                    sdrJob = null
+                    releaseWakeLock()
+                    _uiState.update {
+                        it.copy(
+                            mode = CaptureMode.IDLE,
+                            lastError = pluto.lastError
+                        )
+                    }
                 }
                 return@launch
             }
@@ -1330,27 +1463,18 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 if (pDb > hopPeakDb) hopPeakDb = pDb
 
                 val elapsedMs = now - hopStartMs
-                val estFloor = if (hopsDone >= bandChannels.size) chPowers.sortedArray()[bandChannels.size / 2] else -100f
+                val estFloor = if (hopsDone >= 4) computeHoppingNoiseFloor(chPowers) else -100f
                 val prevOrCur = maxOf(chPowers[currentIdx], hopPeakDb)
-                val isQuiet = hopsDone >= bandChannels.size && (prevOrCur - estFloor) < 5.0f
+                val isQuiet = hopsDone >= 4 && (prevOrCur - estFloor) < 5.0f
                 val targetDwellMs = if (isQuiet) 55L else 140L
 
                 if (elapsedMs >= targetDwellMs && buffersOnHop >= 3) {
                     chPowers[currentIdx] = if (chPowers[currentIdx] <= -99f) hopPeakDb else (chPowers[currentIdx] * 0.45f + hopPeakDb * 0.55f)
                     hopsDone++
-                    val sorted = chPowers.sortedArray()
-                    val noiseFloor = sorted[sorted.size / 2]
-                    val views = bandChannels.mapIndexed { idx, ch ->
-                        val rel = chPowers[idx] - noiseFloor
-                        chActive[idx] = if (chActive[idx]) rel >= 4.0f else rel >= 7.0f
-                        WidebandChannelView(
-                            channelNumber = ch.number,
-                            freqHz = ch.freqHz,
-                            smoothedPowerDb = chPowers[idx],
-                            relativePowerDb = rel,
-                            active = chActive[idx]
-                        )
-                    }
+                    val measuredCount = chPowers.count { it > -99f }
+                    val noiseFloor = computeHoppingNoiseFloor(chPowers)
+                    val views = buildHoppingChannelViews(bandChannels, chPowers, chActive, noiseFloor, measuredCount)
+                    val slotGrid = buildHoppingSlotGrid(views, _uiState.value.snapshot.slotState)
                     val specRow = buildHoppingSpectrumRow(band, chPowers, noiseFloor)
                     wfRows = (listOf(specRow) + wfRows).take(64)
                     val snap = WidebandSnapshot(
@@ -1359,17 +1483,17 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                         noiseFloorDb = noiseFloor,
                         fftDb = specRow,
                         waterfallRows = wfRows,
+                        slotState = slotGrid,
                         channels = views,
                         sourceLabel = "PlutoSDR ($host)"
                     )
                     _uiState.update { it.copy(snapshot = snap) }
 
-                    if (_uiState.value.followCall && autoTuneTarget == null) {
+                    if (_uiState.value.followCall && autoTuneTarget == null && hopsDone >= bandChannels.size) {
                         val candidate = pickFollowChannel(
                             snapshot = snap,
                             nowMs = now,
-                            lastTimedOutChannel = followLastTimedOutChannel,
-                            lastTimedOutAtMs = followLastTimedOutAtMs
+                            cooldownUntilMs = snapshotFollowCooldowns()
                         )
                         if (candidate != null) {
                             autoTuneTarget = candidate
@@ -1389,24 +1513,28 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             val err = pluto.lastError
             pluto.close()
             val targetIdx = autoTuneTarget
-            if (targetIdx != null && _uiState.value.followCall) {
+            if (targetIdx != null && _uiState.value.followCall && sdrJob === myJob) {
                 val chNum = bandChannels.getOrNull(targetIdx)?.number ?: targetIdx
                 appendAudit(AuditSeverity.INFO, "Follow call: auto-tuning PlutoSDR to Ch $chNum")
                 sdrJob = null
-                tuneChannel(targetIdx)
+                tuneChannelInternal(targetIdx, fromFollowHop = true)
                 return@launch
             }
-            _uiState.update {
-                it.copy(
-                    mode = CaptureMode.IDLE,
-                    lastError = err,
-                    statusMessage = if (err == null) "PlutoSDR scan stopped" else err
-                )
+            if (sdrJob === myJob) {
+                sdrJob = null
+                releaseWakeLock()
+                _uiState.update {
+                    it.copy(
+                        mode = CaptureMode.IDLE,
+                        lastError = err,
+                        statusMessage = if (err == null) "PlutoSDR scan stopped" else err
+                    )
+                }
             }
         }
     }
 
-    fun stopCapture() {
+    private fun stopHardwareStreams(stopPcapPlayback: Boolean): Job? {
         ppmJob?.cancel()
         ppmJob = null
         playbackJob?.cancel()
@@ -1430,35 +1558,56 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             prevJob?.join()
             rtlUsb.close()
         }
-        stopPcapAudio()
+        if (stopPcapPlayback) {
+            stopPcapAudio()
+        } else {
+            audioTrack.stop()
+        }
+        return prevJob
+    }
+
+    fun stopCapture() {
+        clearFollowCooldowns()
+        stopHardwareStreams(stopPcapPlayback = true)
         releaseWakeLock()
         _uiState.update {
             it.copy(
                 mode = CaptureMode.IDLE,
                 isProcessingFile = false,
+                isAudioPlaying = false,
+                ppmCalibrating = false,
                 statusMessage = "Capture stopped"
             )
         }
     }
 
     fun tuneChannel(channelIndex: Int) {
+        tuneChannelInternal(channelIndex, fromFollowHop = false)
+    }
+
+    private fun tuneChannelInternal(channelIndex: Int, fromFollowHop: Boolean) {
         val band = _uiState.value.activeBand
         val bandChannels = band.channels()
         if (channelIndex !in bandChannels.indices) return
         val ch = bandChannels[channelIndex]
 
-        val prevJob = sdrJob
-        sdrJob = null
+        val prevJob = stopHardwareStreams(stopPcapPlayback = !fromFollowHop)
         val pendingCleanup = sdrCleanupJob
-        hackRf.stop()
-        hackRf.close()
-        rtlUsb.stop()
-        rtlTcp.stop()
-        rtlTcp.close()
-        pluto.stop()
-        pluto.close()
-        prevJob?.cancel()
-        acquireWakeLock()
+
+        if (_uiState.value.selectedSource == SourceType.SDRPLAY) {
+            releaseWakeLock()
+            _uiState.update {
+                it.copy(
+                    tunedChannelIndex = channelIndex,
+                    mode = CaptureMode.IDLE,
+                    currentTab = AppTab.CHANNEL,
+                    isAudioPlaying = false,
+                    ppmCalibrating = false,
+                    lastError = "SDRplay RSP requires SDRplay's proprietary desktop sdrplay_api daemon (not available on Android). Select Auto, RTL2832U / E4000, HackRF One, or PlutoSDR."
+                )
+            }
+            return
+        }
 
         val sdrs = UsbSdrDetector.scanConnectedSdrs(getApplication())
         val hasHackRf = sdrs.any { it.sourceType == SourceType.HACKRF }
@@ -1470,14 +1619,30 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             (_uiState.value.selectedSource == SourceType.AUTO && !hasHackRf && hasRtlUsb)
 
         val hasHardware = usePluto || useRtlTcp || hasHackRf
-        ppmJob?.cancel()
-        ppmJob = null
+        if (!hasHardware) {
+            releaseWakeLock()
+            _uiState.update {
+                it.copy(
+                    tunedChannelIndex = channelIndex,
+                    mode = CaptureMode.IDLE,
+                    currentTab = AppTab.CHANNEL,
+                    selectedSlotPair = null,
+                    isAudioPlaying = false,
+                    ppmCalibrating = false,
+                    statusMessage = "Viewing Ch ${ch.number} (${ch.formattedMhz} MHz) — connect an SDR for live RX"
+                )
+            }
+            return
+        }
+
+        acquireWakeLock()
         activeIsRtl = useRtlTcp
         activeIsUsb = when {
             usePluto -> hasPlutoUsb
             useRtlTcp -> hasRtlUsb
             else -> hasHackRf
         }
+        val state = _uiState.value
         _uiState.update {
             it.copy(
                 tunedChannelIndex = channelIndex,
@@ -1485,46 +1650,44 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 currentTab = AppTab.CHANNEL,
                 selectedSlotPair = null,
                 ppmCalibrating = false,
-                packetsSeen = if (hasHardware) 0L else it.packetsSeen,
-                parts = if (hasHardware) emptyList() else it.parts,
-                audioFramesPlayed = if (hasHardware) 0L else it.audioFramesPlayed,
-                statusMessage = "Tuned Ch ${ch.number} (${ch.formattedMhz} MHz)"
+                packetsSeen = 0L,
+                parts = emptyList(),
+                audioFramesPlayed = 0L,
+                lastError = null,
+                statusMessage = when {
+                    usePluto -> "Connecting PlutoSDR on Ch ${ch.number} (${ch.formattedMhz} MHz)..."
+                    useRtlTcp -> "Connecting RTL2832U on Ch ${ch.number} (${ch.formattedMhz} MHz)..."
+                    else -> "Opening HackRF One on Ch ${ch.number} (${ch.formattedMhz} MHz)..."
+                }
             )
         }
         appendAudit(AuditSeverity.INFO, "Tuned monitor to Ch ${ch.number} (${ch.formattedMhz} MHz)")
-
-        if (!usePluto && !useRtlTcp && !hasHackRf) return
-
-        val state = _uiState.value
-        if (!usePluto && !useRtlTcp) {
-            // Start real live HackRF One narrowband DECT receive + G.721/G.722 AudioTrack
-            if (!hackRf.openFirstHackRf()) {
-                _uiState.update { it.copy(lastError = hackRf.lastError) }
-                return
-            }
-            val ok = hackRf.setSampleRate(DectConstants.SAMPLE_RATE) &&
-                hackRf.setFrequency(ch.freqHz) &&
-                hackRf.setLnaGain(state.lnaGain) &&
-                hackRf.setVgaGain(state.vgaGain) &&
-                hackRf.setAmpEnable(state.ampEnabled)
-            if (!ok) {
-                val err = hackRf.lastError ?: "Failed to tune HackRF to ${ch.formattedMhz} MHz"
-                hackRf.close()
-                _uiState.update { it.copy(lastError = err) }
-                return
-            }
-        }
-
-        voiceProcessor.reset()
-        resetAudioMixer()
-        audioTrack.applyGain(state.audioEnabled, state.audioMuted, state.audioVolume)
-        if (state.audioEnabled) audioTrack.start()
 
         var livePktCount = 0L
         var liveAudioFrames = 0L
         var followHadVoice = false
         var lastVoiceSeenMs = 0L
         var returnToWideband = false
+        var followTimeoutReason: String? = null
+
+        fun checkFollowTimeout(now: Long, streamStartedAtMs: Long, stopSource: () -> Unit): Boolean {
+            if (!_uiState.value.followCall || returnToWideband) return false
+            if (followHadVoice && (now - lastVoiceSeenMs > FOLLOW_VOICE_TIMEOUT_MS)) {
+                returnToWideband = true
+                followTimeoutReason = "voice ended"
+                recordFollowCooldown(channelIndex, now, FOLLOW_VOICE_COOLDOWN_MS)
+                stopSource()
+                return true
+            }
+            if (!followHadVoice && (now - streamStartedAtMs > FOLLOW_IDLE_BEACON_DWELL_MS)) {
+                returnToWideband = true
+                followTimeoutReason = "idle carrier (no voice)"
+                recordFollowCooldown(channelIndex, now, FOLLOW_IDLE_COOLDOWN_MS)
+                stopSource()
+                return true
+            }
+            return false
+        }
 
         fun emitMixedAudio(slotNum: Int, frame: ShortArray) {
             val selPair = _uiState.value.selectedSlotPair
@@ -1579,12 +1742,13 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     val aHex = pkt.afield.joinToString(" ") { "%02X".format(it) }
                     val bHex = pkt.bfieldForPcap.take(12).joinToString(" ") { "%02X".format(it) }
                     val isVoice = pkt.pcm80 != null || pkt.partSnapshot.voicePresent
+                    val d80Now = _uiState.value.d80Enabled
                     val frameEntry = DecodedFrameEntry(
                         id = ++frameSeq,
                         timestampMs = System.currentTimeMillis(),
                         category = if (isVoice) FrameCategory.VOICE else FrameCategory.MAC,
                         label = if (isVoice) {
-                            if (state.d80Enabled) "B-FIELD G.722" else "B-FIELD G.721"
+                            if (d80Now) "B-FIELD G.722" else "B-FIELD G.721"
                         } else {
                             if (pkt.isPp) "PP A-FIELD" else "RFP A-FIELD"
                         },
@@ -1595,14 +1759,59 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                         aFieldHex = aHex,
                         bFieldHex = bHex
                     )
-                    _uiState.update {
-                        it.copy(
+                    val newSlotRow = ByteArray(DectConstants.DECT_SLOT_COUNT)
+                    var anyVoice = false
+                    var anyQt = false
+                    var vOk = 0L
+                    var vFail = 0L
+                    var vSkip = 0L
+                    for (part in pkt.activeParts) {
+                        if (part.voicePresent) anyVoice = true
+                        if (part.qtSynced) anyQt = true
+                        vOk += part.voiceFramesOk
+                        vFail += part.voiceXcrcFail
+                        vSkip += part.voiceSkipped
+                        if (part.slot in 0 until DectConstants.DECT_SLOT_COUNT) {
+                            val code: Byte = when {
+                                part.voicePresent && part.type == PartType.PP -> 5
+                                part.voicePresent -> 4
+                                part.qtSynced && part.type == PartType.PP -> 3
+                                part.qtSynced -> 2
+                                else -> 1
+                            }
+                            if (code > newSlotRow[part.slot]) newSlotRow[part.slot] = code
+                        }
+                    }
+                    _uiState.update { cur ->
+                        val updatedSlots = cur.snapshot.slotState.mapIndexed { idx, row ->
+                            if (idx == channelIndex) newSlotRow else row
+                        }
+                        val updatedChannels = cur.snapshot.channels.mapIndexed { idx, cv ->
+                            if (idx == channelIndex) {
+                                cv.copy(
+                                    active = true,
+                                    voiceDetected = anyVoice,
+                                    qtSynced = anyQt,
+                                    activeParts = pkt.activeParts.size,
+                                    packetsSeen = livePktCount,
+                                    voiceFramesOk = vOk,
+                                    voiceXcrcFail = vFail,
+                                    voiceSkipped = vSkip
+                                )
+                            } else cv
+                        }
+                        cur.copy(
                             packetsSeen = livePktCount,
                             parts = pkt.activeParts,
                             isAudioPlaying = audioTrack.isRunning(),
                             audioFramesPlayed = liveAudioFrames,
-                            pcapPacketsWritten = pcapWriter?.packetCount ?: it.pcapPacketsWritten,
-                            decodedFrames = (listOf(frameEntry) + it.decodedFrames).take(50)
+                            pcapPacketsWritten = pcapWriter?.packetCount ?: cur.pcapPacketsWritten,
+                            decodedFrames = (listOf(frameEntry) + cur.decodedFrames).take(50),
+                            snapshot = cur.snapshot.copy(
+                                ready = true,
+                                slotState = updatedSlots,
+                                channels = updatedChannels
+                            )
                         )
                     }
                 }
@@ -1641,106 +1850,96 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             onComfortPcm = { slotNum, _, pcm ->
                 emitMixedAudio(slotNum, pcm)
             }
-        ).apply {
-            d80Enabled = state.d80Enabled
-            bfieldFormat = state.bfieldFormat
-            setCipherKey(activeKeyBytes)
-        }
-        activeReceiver = receiver
-
-        _uiState.update {
-            it.copy(
-                lastError = null,
-                isAudioPlaying = audioTrack.isRunning(),
-                statusMessage = when {
-                    usePluto -> "Connecting PlutoSDR on Ch ${ch.number} (${ch.formattedMhz} MHz)..."
-                    useRtlTcp -> "Connecting RTL2832U on Ch ${ch.number} (${ch.formattedMhz} MHz)..."
-                    else -> "HackRF live RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (state.d80Enabled) "D80/G.722" else "P32/G.721"})"
-                }
-            )
-        }
+        )
 
         sdrJob = viewModelScope.launch {
+            val myJob = coroutineContext[Job]
             pendingCleanup?.join()
             prevJob?.join()
-            if (usePluto) {
-                val host = state.plutoHost.ifBlank { PlutoIioSource.DEFAULT_HOST }
-                val port = state.plutoPort.toIntOrNull()?.coerceIn(1, 65535) ?: PlutoIioSource.DEFAULT_PORT
-                if (!pluto.connect(host, port)) {
+            if (sdrJob !== myJob) return@launch
+
+            val curState = _uiState.value
+            receiver.d80Enabled = curState.d80Enabled
+            receiver.bfieldFormat = curState.bfieldFormat
+            receiver.setCipherKey(activeKeyBytes)
+            activeReceiver = receiver
+
+            voiceProcessor.reset()
+            resetAudioMixer()
+            audioTrack.applyGain(curState.audioEnabled, curState.audioMuted, curState.audioVolume)
+            if (curState.audioEnabled) audioTrack.start()
+            _uiState.update { it.copy(isAudioPlaying = audioTrack.isRunning()) }
+
+            fun teardownChannelSession(err: String?) {
+                if (activeReceiver === receiver) {
                     activeReceiver = null
+                }
+                if (sdrJob === myJob) {
+                    sdrJob = null
                     audioTrack.stop()
+                    releaseWakeLock()
                     _uiState.update {
                         it.copy(
+                            mode = CaptureMode.IDLE,
                             isAudioPlaying = false,
-                            lastError = pluto.lastError
+                            lastError = err ?: it.lastError
                         )
                     }
+                }
+            }
+
+            if (usePluto) {
+                val host = curState.plutoHost.ifBlank { PlutoIioSource.DEFAULT_HOST }
+                val port = curState.plutoPort.toIntOrNull()?.coerceIn(1, 65535) ?: PlutoIioSource.DEFAULT_PORT
+                if (!pluto.connect(host, port)) {
+                    teardownChannelSession(pluto.lastError)
                     return@launch
                 }
                 withContext(Dispatchers.IO) {
                     pluto.setSampleRate(DectConstants.SAMPLE_RATE)
-                    pluto.setManualGain(state.lnaGain)
+                    pluto.setManualGain(curState.lnaGain)
                     pluto.setFrequency(ch.freqHz)
                 }
                 _uiState.update {
                     it.copy(
-                        statusMessage = "PlutoSDR RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (state.d80Enabled) "D80/G.722" else "P32/G.721"})"
+                        statusMessage = "PlutoSDR RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (_uiState.value.d80Enabled) "D80/G.722" else "P32/G.721"})"
                     )
                 }
+                val streamStartedAtMs = System.currentTimeMillis()
                 pluto.streamReceiveLoop(bufferSamples = PlutoIioSource.DEFAULT_BUFFER_SAMPLES) { buf, n ->
                     receiver.processCs8Buffer(buf, n, _uiState.value.dcBlockEnabled)
-                    if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastVoiceSeenMs > FOLLOW_TIMEOUT_MS) {
-                            returnToWideband = true
-                            followLastTimedOutChannel = channelIndex
-                            followLastTimedOutAtMs = now
-                            pluto.stop()
-                        }
-                    }
+                    checkFollowTimeout(System.currentTimeMillis(), streamStartedAtMs) { pluto.stop() }
                 }
-                activeReceiver = null
-                audioTrack.stop()
                 val err = pluto.lastError
                 pluto.close()
-                if (returnToWideband && _uiState.value.followCall) {
-                    appendAudit(AuditSeverity.INFO, "Follow call: voice lost on Ch ${ch.number}, returning to PlutoSDR scan")
+                if (activeReceiver === receiver) activeReceiver = null
+                audioTrack.stop()
+                if (returnToWideband && _uiState.value.followCall && sdrJob === myJob) {
+                    appendAudit(AuditSeverity.INFO, "Follow call: ${followTimeoutReason ?: "timeout"} on Ch ${ch.number}, returning to PlutoSDR scan")
                     sdrJob = null
-                    startWidebandScan()
+                    startWidebandScanInternal(fromFollowHop = true)
                     return@launch
                 }
-                _uiState.update {
-                    it.copy(
-                        isAudioPlaying = false,
-                        lastError = err ?: it.lastError
-                    )
-                }
+                teardownChannelSession(err)
                 return@launch
             }
 
             if (useRtlTcp && hasRtlUsb) {
                 val opened = withContext(Dispatchers.IO) { rtlUsb.openFirstRtlSdr() }
                 if (!opened) {
-                    activeReceiver = null
-                    audioTrack.stop()
-                    _uiState.update {
-                        it.copy(
-                            isAudioPlaying = false,
-                            lastError = rtlUsb.lastError
-                        )
-                    }
+                    teardownChannelSession(rtlUsb.lastError)
                     return@launch
                 }
                 try {
                     withContext(Dispatchers.IO) {
                         rtlUsb.setSampleRate(RtlTcpSource.RTL_DECT_SAMPLE_RATE)
                         rtlUsb.setTunerBandwidth(RtlSdrUsbSource.DECT_TUNER_BW_HZ)
-                        if (state.rtlPpm != 0) rtlUsb.setFreqCorrection(state.rtlPpm)
-                        if (state.lnaGain <= 0) {
+                        if (curState.rtlPpm != 0) rtlUsb.setFreqCorrection(curState.rtlPpm)
+                        if (curState.lnaGain <= 0) {
                             rtlUsb.setGainMode(false)
                         } else {
                             rtlUsb.setGainMode(true)
-                            rtlUsb.setGainTenthsDb(state.lnaGain * 10)
+                            rtlUsb.setGainTenthsDb(curState.lnaGain * 10)
                         }
                         rtlUsb.setFrequency(ch.freqHz)
                     }
@@ -1748,9 +1947,10 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     rtlUsb.tunerWarning?.let { warn -> appendAudit(AuditSeverity.WARN, warn) }
                     _uiState.update {
                         it.copy(
-                            statusMessage = "RTL2832U ($tunerInfo, USB) RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (state.d80Enabled) "D80/G.722" else "P32/G.721"})"
+                            statusMessage = "RTL2832U ($tunerInfo, USB) RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (_uiState.value.d80Enabled) "D80/G.722" else "P32/G.721"})"
                         )
                     }
+                    val streamStartedAtMs = System.currentTimeMillis()
                     val rxQueue = Channel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
                     val dspJob = viewModelScope.launch(Dispatchers.Default) {
                         val upsampler = RtlTcpSource.Cu8Upsampler2x()
@@ -1760,15 +1960,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                             if (cs8Len > 0) {
                                 receiver.processCs8Buffer(cs8Buf, cs8Len, _uiState.value.dcBlockEnabled)
                             }
-                            if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
-                                val now = System.currentTimeMillis()
-                                if (now - lastVoiceSeenMs > FOLLOW_TIMEOUT_MS) {
-                                    returnToWideband = true
-                                    followLastTimedOutChannel = channelIndex
-                                    followLastTimedOutAtMs = now
-                                    rtlUsb.stop()
-                                    break
-                                }
+                            if (checkFollowTimeout(System.currentTimeMillis(), streamStartedAtMs) { rtlUsb.stop() }) {
+                                break
                             }
                         }
                     }
@@ -1781,50 +1974,38 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                         dspJob.join()
                     }
                 } finally {
-                    activeReceiver = null
-                    audioTrack.stop()
+                    if (activeReceiver === receiver) activeReceiver = null
+                    if (sdrJob === myJob) audioTrack.stop()
                     withContext(NonCancellable + Dispatchers.IO) {
                         rtlUsb.close()
                     }
                 }
                 val err = rtlUsb.lastError
-                if (returnToWideband && _uiState.value.followCall) {
-                    appendAudit(AuditSeverity.INFO, "Follow call: voice lost on Ch ${ch.number}, returning to RTL2832U USB scan")
+                if (returnToWideband && _uiState.value.followCall && sdrJob === myJob) {
+                    appendAudit(AuditSeverity.INFO, "Follow call: ${followTimeoutReason ?: "timeout"} on Ch ${ch.number}, returning to RTL2832U USB scan")
                     sdrJob = null
-                    startWidebandScan()
+                    startWidebandScanInternal(fromFollowHop = true)
                     return@launch
                 }
-                _uiState.update {
-                    it.copy(
-                        isAudioPlaying = false,
-                        lastError = err ?: it.lastError
-                    )
-                }
+                teardownChannelSession(err)
                 return@launch
             }
 
             if (useRtlTcp) {
-                val host = state.rtlTcpHost.ifBlank { "127.0.0.1" }
-                val port = state.rtlTcpPort.toIntOrNull()?.coerceIn(1, 65535) ?: 1234
+                val host = curState.rtlTcpHost.ifBlank { "127.0.0.1" }
+                val port = curState.rtlTcpPort.toIntOrNull()?.coerceIn(1, 65535) ?: 1234
                 if (!rtlTcp.connect(host, port)) {
-                    activeReceiver = null
-                    audioTrack.stop()
-                    _uiState.update {
-                        it.copy(
-                            isAudioPlaying = false,
-                            lastError = rtlTcp.lastError
-                        )
-                    }
+                    teardownChannelSession(rtlTcp.lastError)
                     return@launch
                 }
                 withContext(Dispatchers.IO) {
                     rtlTcp.setSampleRate(RtlTcpSource.RTL_DECT_SAMPLE_RATE)
-                    if (state.rtlPpm != 0) rtlTcp.setFreqCorrection(state.rtlPpm)
-                    if (state.lnaGain <= 0) {
+                    if (curState.rtlPpm != 0) rtlTcp.setFreqCorrection(curState.rtlPpm)
+                    if (curState.lnaGain <= 0) {
                         rtlTcp.setGainMode(false)
                     } else {
                         rtlTcp.setGainMode(true)
-                        rtlTcp.setGainTenthsDb(state.lnaGain * 10)
+                        rtlTcp.setGainTenthsDb(curState.lnaGain * 10)
                     }
                     rtlTcp.setAgcMode(false)
                     rtlTcp.setFrequency(ch.freqHz)
@@ -1833,9 +2014,10 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 rtlTcp.tunerWarning?.let { warn -> appendAudit(AuditSeverity.WARN, warn) }
                 _uiState.update {
                     it.copy(
-                        statusMessage = "RTL2832U ($tunerInfo) RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (state.d80Enabled) "D80/G.722" else "P32/G.721"})"
+                        statusMessage = "RTL2832U ($tunerInfo) RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (_uiState.value.d80Enabled) "D80/G.722" else "P32/G.721"})"
                     )
                 }
+                val streamStartedAtMs = System.currentTimeMillis()
                 val rxQueue = Channel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
                 val dspJob = viewModelScope.launch(Dispatchers.Default) {
                     val upsampler = RtlTcpSource.Cu8Upsampler2x()
@@ -1845,15 +2027,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                         if (cs8Len > 0) {
                             receiver.processCs8Buffer(cs8Buf, cs8Len, _uiState.value.dcBlockEnabled)
                         }
-                        if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
-                            val now = System.currentTimeMillis()
-                            if (now - lastVoiceSeenMs > FOLLOW_TIMEOUT_MS) {
-                                returnToWideband = true
-                                followLastTimedOutChannel = channelIndex
-                                followLastTimedOutAtMs = now
-                                rtlTcp.stop()
-                                break
-                            }
+                        if (checkFollowTimeout(System.currentTimeMillis(), streamStartedAtMs) { rtlTcp.stop() }) {
+                            break
                         }
                     }
                 }
@@ -1865,83 +2040,67 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     rxQueue.close()
                     dspJob.join()
                 }
-                activeReceiver = null
-                audioTrack.stop()
                 val err = rtlTcp.lastError
                 rtlTcp.close()
-                if (returnToWideband && _uiState.value.followCall) {
-                    appendAudit(AuditSeverity.INFO, "Follow call: voice lost on Ch ${ch.number}, returning to RTL-TCP scan")
+                if (activeReceiver === receiver) activeReceiver = null
+                if (sdrJob === myJob) audioTrack.stop()
+                if (returnToWideband && _uiState.value.followCall && sdrJob === myJob) {
+                    appendAudit(AuditSeverity.INFO, "Follow call: ${followTimeoutReason ?: "timeout"} on Ch ${ch.number}, returning to RTL-TCP scan")
                     sdrJob = null
-                    startWidebandScan()
+                    startWidebandScanInternal(fromFollowHop = true)
                     return@launch
                 }
-                _uiState.update {
-                    it.copy(
-                        isAudioPlaying = false,
-                        lastError = err ?: it.lastError
-                    )
-                }
+                teardownChannelSession(err)
                 return@launch
             }
 
-            hackRf.streamReceiveLoop(bufferSizeBytes = 65_536) { buf, n ->
-                receiver.processCs8Buffer(buf, n, _uiState.value.dcBlockEnabled)
-                if (_uiState.value.followCall && followHadVoice && !returnToWideband) {
-                    val now = System.currentTimeMillis()
-                    if (now - lastVoiceSeenMs > FOLLOW_TIMEOUT_MS) {
-                        returnToWideband = true
-                        followLastTimedOutChannel = channelIndex
-                        followLastTimedOutAtMs = now
-                        hackRf.stop()
-                    }
-                }
+            if (!hackRf.openFirstHackRf()) {
+                teardownChannelSession(hackRf.lastError)
+                return@launch
             }
-            activeReceiver = null
-            audioTrack.stop()
-            val err = hackRf.lastError
-            hackRf.close()
-            if (returnToWideband && _uiState.value.followCall) {
-                appendAudit(AuditSeverity.INFO, "Follow call: voice lost on Ch ${ch.number}, returning to wideband scan")
-                sdrJob = null
-                startWidebandScan()
+            val ok = hackRf.setSampleRate(DectConstants.SAMPLE_RATE) &&
+                hackRf.setFrequency(ch.freqHz) &&
+                hackRf.setLnaGain(curState.lnaGain) &&
+                hackRf.setVgaGain(curState.vgaGain) &&
+                hackRf.setAmpEnable(curState.ampEnabled)
+            if (!ok) {
+                val err = hackRf.lastError ?: "Failed to tune HackRF to ${ch.formattedMhz} MHz"
+                hackRf.close()
+                teardownChannelSession(err)
                 return@launch
             }
             _uiState.update {
                 it.copy(
-                    isAudioPlaying = false,
-                    lastError = err ?: it.lastError
+                    statusMessage = "HackRF live RX on Ch ${ch.number} (${ch.formattedMhz} MHz, ${if (_uiState.value.d80Enabled) "D80/G.722" else "P32/G.721"})"
                 )
             }
+            val streamStartedAtMs = System.currentTimeMillis()
+            hackRf.streamReceiveLoop(bufferSizeBytes = 65_536) { buf, n ->
+                receiver.processCs8Buffer(buf, n, _uiState.value.dcBlockEnabled)
+                checkFollowTimeout(System.currentTimeMillis(), streamStartedAtMs) { hackRf.stop() }
+            }
+            val err = hackRf.lastError
+            hackRf.close()
+            if (activeReceiver === receiver) activeReceiver = null
+            if (sdrJob === myJob) audioTrack.stop()
+            if (returnToWideband && _uiState.value.followCall && sdrJob === myJob) {
+                appendAudit(AuditSeverity.INFO, "Follow call: ${followTimeoutReason ?: "timeout"} on Ch ${ch.number}, returning to wideband scan")
+                sdrJob = null
+                startWidebandScanInternal(fromFollowHop = true)
+                return@launch
+            }
+            teardownChannelSession(err)
         }
     }
 
     fun backToScan() {
-        ppmJob?.cancel()
-        ppmJob = null
-        activeReceiver = null
-        activeIsRtl = false
-        activeIsUsb = false
-        val prevJob = sdrJob
-        sdrJob = null
-        val prevCleanup = sdrCleanupJob
-        hackRf.stop()
-        hackRf.close()
-        rtlUsb.stop()
-        rtlTcp.stop()
-        rtlTcp.close()
-        pluto.stop()
-        pluto.close()
-        prevJob?.cancel()
-        sdrCleanupJob = viewModelScope.launch(Dispatchers.IO) {
-            prevCleanup?.join()
-            prevJob?.join()
-            rtlUsb.close()
-        }
-        stopPcapAudio()
+        clearFollowCooldowns()
+        stopHardwareStreams(stopPcapPlayback = true)
         releaseWakeLock()
         _uiState.update {
             it.copy(
                 mode = if (it.isProcessingFile) CaptureMode.WIDEBAND else CaptureMode.IDLE,
+                isAudioPlaying = false,
                 ppmCalibrating = false,
                 currentTab = AppTab.SCANNER
             )
@@ -1950,7 +2109,16 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setAudioEnabled(enabled: Boolean) {
         audioTrack.applyGain(enabled, _uiState.value.audioMuted, _uiState.value.audioVolume)
-        _uiState.update { it.copy(audioEnabled = enabled) }
+        if (enabled && _uiState.value.mode == CaptureMode.NARROWBAND && activeReceiver != null && !audioTrack.isRunning()) {
+            audioTrack.start()
+        }
+        _uiState.update {
+            it.copy(
+                audioEnabled = enabled,
+                isAudioPlaying = audioTrack.isRunning()
+            )
+        }
+        savePrefs()
     }
 
     fun setAudioMuted(muted: Boolean) {
@@ -1968,43 +2136,117 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     fun playPcapAudio() {
         val summary = _uiState.value.pcapSummary ?: return
         val selPair = _uiState.value.selectedSlotPair
-        val unencVoice = summary.packets.filter { pkt ->
-            !pkt.isCipheredHint && pkt.bfield.size >= 40 &&
+        val key = activeKeyBytes?.takeIf { it.size == 8 || it.size == 16 }
+        val bfFormat = _uiState.value.bfieldFormat
+
+        fun decryptPcapBfield(pkt: com.dedective.app.core.PcapDectPacket, ck: ByteArray): ByteArray {
+            val isD80 = pkt.bfield.size >= 100
+            val ks = if (ck.size == 16) {
+                if (isD80) Dsc2Decryptor.keystreamD80(ck, pkt.frameNum, pkt.mfn)
+                else Dsc2Decryptor.keystreamD32(ck, pkt.frameNum, pkt.mfn)
+            } else {
+                val iv = DscCipher.buildIvBasic(pkt.frameNum, pkt.mfn)
+                val len = if (isD80) DscCipher.D80_KEYSTREAM_BYTES else DscCipher.P32_KEYSTREAM_BYTES
+                DscCipher.keystream(ck, iv, len)
+            }
+            return DscCipher.decryptBfield(ks, isD80, pkt.isPp, bfFormat, pkt.bfield)
+        }
+
+        val slotVoice = summary.packets.filter { pkt ->
+            pkt.hasVoiceHint && pkt.bfield.size >= 40 &&
                 (selPair == null || (pkt.slot % 12) == selPair)
         }
-        if (unencVoice.isEmpty()) {
-            _uiState.update {
-                it.copy(lastError = "No unencrypted P32 voice B-fields (≥40 bytes) found for current slot filter.")
+        val cipheredFrames = slotVoice.filter { it.isCipheredHint }
+        val alreadyPreDecrypted = if (cipheredFrames.isEmpty()) {
+            false
+        } else {
+            val hasRealXcrc = cipheredFrames.any { it.xcrc != 0 }
+            if (!hasRealXcrc) {
+                false
+            } else {
+                val sample = cipheredFrames.take(64)
+                val rawMatches = sample.count { pkt ->
+                    val calc = if (pkt.bfield.size >= 100) DectCrc.calcXcrcD80(pkt.bfield) else DectCrc.calcXcrcP32(pkt.bfield)
+                    calc == (pkt.xcrc and 0x0F)
+                }
+                if (key != null) {
+                    val syncedSample = sample.filter { it.mfnSynced }
+                    val decMatches = syncedSample.count { pkt ->
+                        val dec = decryptPcapBfield(pkt, key)
+                        val calc = if (dec.size >= 100) DectCrc.calcXcrcD80(dec) else DectCrc.calcXcrcP32(dec)
+                        calc == (pkt.xcrc and 0x0F)
+                    }
+                    syncedSample.isNotEmpty() && decMatches > rawMatches
+                } else {
+                    sample.size >= 8 && rawMatches * 4 < sample.size
+                }
             }
+        }
+
+        val playableVoice = slotVoice.filter { pkt ->
+            !pkt.isCipheredHint || alreadyPreDecrypted || (key != null && pkt.mfnSynced)
+        }
+        if (playableVoice.isEmpty()) {
+            val msg = when {
+                cipheredFrames.isNotEmpty() && key == null ->
+                    "PCAP voice frames are encrypted — run Auto Recover / Solve PCAP or apply a DSC/DSC2 key first."
+                cipheredFrames.isNotEmpty() && key != null ->
+                    "Encrypted PCAP lacks Qt multiframe (MFN) sync packets required to reconstruct DSC/DSC2 IVs."
+                else ->
+                    "No voice B-fields (P32 G.721 / D80 G.722) found for current slot filter."
+            }
+            _uiState.update { it.copy(lastError = msg) }
             return
         }
 
         stopPcapAudio()
         voiceProcessor.reset()
         val state = _uiState.value
-        audioTrack.applyGain(state.audioEnabled, state.audioMuted, state.audioVolume)
+        audioTrack.applyGain(true, state.audioMuted, state.audioVolume)
         audioTrack.start()
+        val codecLabel = if (playableVoice.any { it.bfield.size >= 100 }) "G.721/G.722" else "G.721"
+        val decLabel = if (cipheredFrames.isNotEmpty() && !alreadyPreDecrypted && key != null) "decrypted " else ""
         _uiState.update {
             it.copy(
                 isAudioPlaying = true,
                 audioFramesPlayed = 0L,
                 lastError = null,
-                statusMessage = "Playing ${unencVoice.size} unencrypted G.721 frame(s) via AudioTrack…"
+                statusMessage = "Playing ${playableVoice.size} ${decLabel}$codecLabel frame(s) via AudioTrack…"
             )
         }
 
         audioJob = viewModelScope.launch(Dispatchers.Default) {
-            val decoders = HashMap<Int, G721Decoder>()
+            val g721Decoders = HashMap<Int, G721Decoder>()
+            val g722Decoders = HashMap<Int, G722Decoder>()
             var accumPcm: ShortArray? = null
             var slotMask = 0
             var framesPlayed = 0L
             try {
-                for (pkt in unencVoice) {
+                for (pkt in playableVoice) {
                     if (!isActive) break
-                    val bfield = DectCrc.descrambleBfield(pkt.bfield.copyOf(40), pkt.frameNum)
+                    val isD80 = pkt.bfield.size >= 100
+                    val plainScrambled = if (pkt.isCipheredHint && !alreadyPreDecrypted && key != null) {
+                        decryptPcapBfield(pkt, key)
+                    } else {
+                        pkt.bfield.copyOf(if (isD80) 100 else 40)
+                    }
+                    val descrambled = DectCrc.descrambleBfield(plainScrambled, pkt.frameNum)
                     val decKey = (if (pkt.isPp) 0x100 else 0) or (pkt.slot and 0xFF)
-                    val dec = decoders.getOrPut(decKey) { G721Decoder() }
-                    val pcm = dec.decodeBfield(bfield)
+                    val pcm = if (isD80) {
+                        val g722Bytes = ByteArray(80)
+                        if (bfFormat == BFieldFormat.MULTI_SUBFIELD) {
+                            for (sf in 0 until 10) {
+                                System.arraycopy(descrambled, sf * 10, g722Bytes, sf * 8, 8)
+                            }
+                        } else {
+                            System.arraycopy(descrambled, 0, g722Bytes, 0, 80)
+                        }
+                        val dec = g722Decoders.getOrPut(decKey) { G722Decoder(64000, eightK = true) }
+                        dec.decode(g722Bytes, 80)
+                    } else {
+                        val dec = g721Decoders.getOrPut(decKey) { G721Decoder() }
+                        dec.decodeBfield(descrambled)
+                    }
                     val bit = 1 shl (pkt.slot.coerceIn(0, 23))
                     val cur = accumPcm
                     if (cur == null) {
@@ -2031,11 +2273,12 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             } finally {
                 audioTrack.stop()
+                audioTrack.applyGain(_uiState.value.audioEnabled, _uiState.value.audioMuted, _uiState.value.audioVolume)
                 _uiState.update {
                     it.copy(
                         isAudioPlaying = false,
                         audioFramesPlayed = framesPlayed,
-                        statusMessage = "Finished G.721 playback ($framesPlayed audio frames)"
+                        statusMessage = "Finished $codecLabel playback ($framesPlayed audio frames)"
                     )
                 }
             }
@@ -2050,6 +2293,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun setFollowCall(enabled: Boolean) {
+        clearFollowCooldowns()
         _uiState.update { it.copy(followCall = enabled) }
         savePrefs()
     }

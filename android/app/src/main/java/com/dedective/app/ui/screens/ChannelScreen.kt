@@ -374,6 +374,16 @@ private fun TunedChannelHeaderCard(
         colors = CardDefaults.cardColors(containerColor = RfColors.CardBg),
         border = BorderStroke(1.dp, RfColors.SignalGreen.copy(alpha = 0.5f))
     ) {
+        val isRtlBackend = state.selectedSource == SourceType.RTL_SDR ||
+            (state.selectedSource == SourceType.AUTO &&
+                state.connectedSdrs.any { it.sourceType == SourceType.RTL_SDR } &&
+                state.connectedSdrs.none { it.sourceType == SourceType.HACKRF })
+        val srText = if (isRtlBackend) {
+            "2.304→4.608 Msps"
+        } else {
+            "${"%.3f".format(DectConstants.SAMPLE_RATE / 1e6)} Msps"
+        }
+
         Column(modifier = Modifier.padding(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -387,7 +397,7 @@ private fun TunedChannelHeaderCard(
                         color = RfColors.SignalGreen
                     )
                     Text(
-                        text = "Narrowband monitor • SR ${"%.3f".format(DectConstants.SAMPLE_RATE / 1e6)} Msps • ${if (state.d80Enabled) "D80 (G.722)" else "P32 (G.721)"}",
+                        text = "Narrowband monitor • SR $srText • ${if (state.d80Enabled) "D80 (G.722)" else "P32 (G.721)"}",
                         style = MaterialTheme.typography.labelSmall,
                         color = RfColors.MutedText
                     )
@@ -402,11 +412,6 @@ private fun TunedChannelHeaderCard(
                     Text(stringResource(R.string.action_back_to_scan))
                 }
             }
-
-            val isRtlBackend = state.selectedSource == SourceType.RTL_SDR ||
-                (state.selectedSource == SourceType.AUTO &&
-                    state.connectedSdrs.any { it.sourceType == SourceType.RTL_SDR } &&
-                    state.connectedSdrs.none { it.sourceType == SourceType.HACKRF })
 
             Spacer(modifier = Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {

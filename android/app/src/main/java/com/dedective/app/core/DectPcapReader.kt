@@ -21,7 +21,9 @@ data class PcapDectPacket(
     val hasVoiceHint: Boolean,
     val isCipheredHint: Boolean,
     val isCleartextCc: Boolean,
-    val decryptedBfieldPreviewHex: String? = null
+    val decryptedBfieldPreviewHex: String? = null,
+    val mfn: Int = 0,
+    val mfnSynced: Boolean = false
 ) {
     val directionLabel: String get() = if (isPp) "PP" else "RFP"
     val afieldHex: String get() = afield.joinToString("") { "%02X".format(it) }
@@ -105,14 +107,33 @@ object DectPcapReader {
             var cipherActive = false
             var cipherAlgo = 0
             var dscSupported = false
+            var dsaa2Supported = false
             var dsc2Supported = false
             var mfn = 0
             var mfnSynced = false
+            var lastFn = -1
             var voiceFramesOk = 0L
             var voiceXcrcFail = 0L
+            val cBuf = ByteArray(64)
+            var cLen = 0
         }
 
         val partsMap = linkedMapOf<String, MutablePart>()
+
+        fun findPairedPart(mp: MutablePart): MutablePart? {
+            val oppType = if (mp.type == PartType.PP) PartType.RFP else PartType.PP
+            val duplexKey = "${oppType.label}:S${(mp.slot + 12) % 24}"
+            partsMap[duplexKey]?.let { return it }
+            if (mp.partIdHex != "??????????") {
+                partsMap.values.firstOrNull {
+                    it.type == oppType && it.partIdHex == mp.partIdHex
+                }?.let { return it }
+            }
+            if (mp.type == PartType.PP) {
+                partsMap.values.firstOrNull { it.type == PartType.RFP && it.mfnSynced }?.let { return it }
+            }
+            return null
+        }
 
         while (totalPackets < MAX_PACKETS && readFully(stream, recHdr)) {
             val hb = ByteBuffer.wrap(recHdr).order(order)
@@ -164,82 +185,129 @@ object DectPcapReader {
             val isNt = (tailHeader == 3) // Identities Nt header (RFPI / IPUI)
             val isQt = (tailHeader == 4) // System info / MFN Qt header
             val isCt = (tailHeader == 0 || tailHeader == 1) // C-channel signalling
-            val hasVoice = (aFieldBa == 0x00 || aFieldBa == 0x01 || aFieldBa == 0x02) && bfield.size >= 40
+            val hasVoice = (aFieldBa == 0x00 || aFieldBa == 0x01) && bfield.size >= 40
 
             val type = if (isPp) PartType.PP else PartType.RFP
             val partKey = "${type.label}:S$slot"
             val mp = partsMap.getOrPut(partKey) {
                 MutablePart(partsMap.size, type, "??????????", slot)
             }
-            if (isNt) {
+            val paired = findPairedPart(mp)
+            if (isPp && !mp.mfnSynced && paired != null && paired.mfnSynced) {
+                mp.mfn = paired.mfn
+                mp.mfnSynced = true
+            }
+            if (!isPp && rcrcOk) {
+                if (mp.lastFn >= 0 && frameNum < mp.lastFn && mp.mfnSynced) {
+                    mp.mfn = (mp.mfn + 1) and 0xFFFFFF
+                    paired?.let {
+                        it.mfn = mp.mfn
+                        it.mfnSynced = true
+                    }
+                }
+                mp.lastFn = frameNum
+            }
+
+            if (rcrcOk && isNt) {
                 val idBytes = afield.copyOfRange(1, 6)
                 mp.partIdHex = idBytes.joinToString("") { "%02X".format(it) }
             }
             val idHex = mp.partIdHex
             mp.slot = slot
             if (rcrcOk) mp.packetsOk++ else mp.packetsBadCrc++
-            if (hasVoice) {
+            if (rcrcOk && hasVoice) {
                 mp.voicePresent = true
                 mp.voiceFramesOk++
             }
-            if (isQt) {
+            if (rcrcOk && isQt) {
                 mp.qtSynced = true
+                paired?.qtSynced = true
                 val qh = (afield[1].toInt() and 0xF0) ushr 4
                 if (qh == 3) {
-                    mp.dscSupported = (afield[5].toInt() and 0x04) != 0
+                    // EN 300 175-5 Annex F: bit a37 -> afield[4] bit 2 (0x04)
+                    mp.dscSupported = (afield[4].toInt() and 0x04) != 0
                 } else if (qh == 6) {
                     mp.mfn = ((afield[3].toInt() and 0xFF) shl 16) or
                         ((afield[4].toInt() and 0xFF) shl 8) or
                         (afield[5].toInt() and 0xFF)
                     mp.mfnSynced = true
+                    paired?.let {
+                        it.mfn = mp.mfn
+                        it.mfnSynced = true
+                    }
                 } else if (qh == 11) {
+                    // TS 102 527-1 Table 22: a43 = DSAA2 (0x10), a44 = DSC2 (0x08)
+                    mp.dsaa2Supported = (afield[5].toInt() and 0x10) != 0
                     mp.dsc2Supported = (afield[5].toInt() and 0x08) != 0
                 }
             }
 
             // Passive MT encryption control inspection (EN 300 175-3: mtHdr == 5)
-            if (isMt && afield.size >= 6) {
+            if (rcrcOk && isMt && afield.size >= 6) {
                 val mtHdr = (afield[1].toInt() ushr 4) and 0x0F
                 val mtCmd = afield[1].toInt() and 0x0F
                 if (mtHdr == 5) {
                     when (mtCmd) {
                         0x1, 0x9, 0x2, 0xA -> if (!mp.cipherActive) {
                             mp.cipherActive = true
+                            paired?.cipherActive = true
                             mp.audit.sawPtAuth = true
+                            paired?.audit?.sawPtAuth = true
                             mp.audit.onCipherEnabled(mp.rxId) { auditEvents += it }
                         }
-                        0x5, 0x6, 0xB -> mp.cipherActive = false
+                        0x5, 0x6, 0xB -> {
+                            mp.cipherActive = false
+                            paired?.cipherActive = false
+                        }
                     }
                 }
             }
-            val isCipheredHint = mp.cipherActive
+            val authPart = if (isPp && paired != null && paired.mfnSynced) paired else mp
+            val isCipheredHint = mp.cipherActive || (paired?.cipherActive == true)
 
             // Passive IV-reuse observation using standard DSC IV (FN + MFN)
-            if (mp.cipherActive && mp.mfnSynced) {
-                val iv35 = DscCipher.buildIvBasic(frameNum, mp.mfn)
+            if (rcrcOk && isCipheredHint && authPart.mfnSynced) {
+                val iv35 = DscCipher.buildIvBasic(frameNum, authPart.mfn)
                 mp.audit.checkIv(iv35, if (isPp) 1 else 0, mp.rxId) { auditEvents += it }
             }
 
-            // Passive C-channel Call Control inspection (cleartext vs ciphered)
+            // Reassemble 5-byte Ct segments and inspect real LAPC Call Control (PD=0x03) NWK frames
             var isCleartextCc = false
-            if (isCt && afield.size >= 6) {
-                val nwk = afield.copyOfRange(1, 6)
-                if ((nwk[0].toInt() and 0x0F) == 0x03) {
-                    if (!mp.cipherActive) {
+            if (rcrcOk && isCt && afield.size >= 6 && !isCipheredHint) {
+                val seg = afield.copyOfRange(1, 6)
+                if (mp.cLen + 5 > mp.cBuf.size) {
+                    System.arraycopy(mp.cBuf, 5, mp.cBuf, 0, mp.cBuf.size - 5)
+                    mp.cLen = mp.cBuf.size - 5
+                }
+                System.arraycopy(seg, 0, mp.cBuf, mp.cLen, 5)
+                mp.cLen += 5
+                var off = 0
+                while (off + 7 <= mp.cLen) {
+                    val lenOct = mp.cBuf[off + 2].toInt() and 0xFF
+                    if ((lenOct and 0x01) == 0) { off++; continue }
+                    val nwkLen = lenOct ushr 2
+                    if (nwkLen < 4 || nwkLen > 58 || off + 3 + nwkLen > mp.cLen) { off++; continue }
+                    val nwk = mp.cBuf.copyOfRange(off + 3, off + 3 + nwkLen)
+                    if ((nwk[0].toInt() and 0x0F) == 0x03) {
                         isCleartextCc = true
+                        mp.audit.inspectCcNwk(nwk, false, mp.rxId) { auditEvents += it }
+                        mp.cLen = 0
+                        break
                     }
-                    mp.audit.inspectCcNwk(nwk, mp.cipherActive, mp.rxId) { auditEvents += it }
+                    off++
                 }
             }
 
-            // Optional explicit-key DSC / DSC2 decryption preview (NO key recovery)
-            val decryptedPreview = if (explicitDsc2Key128 != null && (explicitDsc2Key128.size == 16 || explicitDsc2Key128.size == 8) && bfield.size >= 40 && mp.cipherActive) {
+            // Optional explicit-key DSC / DSC2 decryption preview
+            val decryptedPreview = if (explicitDsc2Key128 != null &&
+                (explicitDsc2Key128.size == 16 || explicitDsc2Key128.size == 8) &&
+                bfield.size >= 40 && isCipheredHint && authPart.mfnSynced) {
                 val isD80 = bfield.size >= 100
                 val ks = if (explicitDsc2Key128.size == 16) {
-                    if (isD80) Dsc2Decryptor.keystreamD80(explicitDsc2Key128, frameNum, mp.mfn)
-                    else Dsc2Decryptor.keystreamD32(explicitDsc2Key128, frameNum, mp.mfn)
+                    if (isD80) Dsc2Decryptor.keystreamD80(explicitDsc2Key128, frameNum, authPart.mfn)
+                    else Dsc2Decryptor.keystreamD32(explicitDsc2Key128, frameNum, authPart.mfn)
                 } else {
-                    val iv = DscCipher.buildIvBasic(frameNum, mp.mfn)
+                    val iv = DscCipher.buildIvBasic(frameNum, authPart.mfn)
                     val len = if (isD80) DscCipher.D80_KEYSTREAM_BYTES else DscCipher.P32_KEYSTREAM_BYTES
                     DscCipher.keystream(explicitDsc2Key128, iv, len)
                 }
@@ -281,7 +349,9 @@ object DectPcapReader {
                 hasVoiceHint = hasVoice,
                 isCipheredHint = isCipheredHint,
                 isCleartextCc = isCleartextCc,
-                decryptedBfieldPreviewHex = decryptedPreview
+                decryptedBfieldPreviewHex = decryptedPreview,
+                mfn = authPart.mfn,
+                mfnSynced = authPart.mfnSynced
             )
         }
 
@@ -290,13 +360,14 @@ object DectPcapReader {
                 rxId = mp.rxId,
                 type = mp.type,
                 partIdHex = mp.partIdHex,
-                partIdValid = mp.partIdHex.isNotEmpty(),
+                partIdValid = mp.partIdHex != "??????????",
                 voicePresent = mp.voicePresent,
                 qtSynced = mp.qtSynced,
                 slot = mp.slot,
                 cipherActive = mp.cipherActive,
                 cipherAlgo = mp.cipherAlgo,
                 dscSupported = mp.dscSupported,
+                dsaa2Supported = mp.dsaa2Supported,
                 dsc2Supported = mp.dsc2Supported,
                 multiframeNum = mp.mfn,
                 mfnSynced = mp.mfnSynced,
