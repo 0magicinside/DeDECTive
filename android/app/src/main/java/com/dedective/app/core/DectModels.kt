@@ -106,11 +106,14 @@ data class WidebandSnapshot(
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is WidebandSnapshot) return false
+        val slotsEqual = slotState.size == other.slotState.size &&
+            slotState.indices.all { i -> slotState[i].contentEquals(other.slotState[i]) }
         return ready == other.ready &&
             bufferedSamples == other.bufferedSamples &&
             noiseFloorDb == other.noiseFloorDb &&
             fftDb.contentEquals(other.fftDb) &&
             waterfallRows == other.waterfallRows &&
+            slotsEqual &&
             channels == other.channels &&
             sourceLabel == other.sourceLabel
     }
@@ -120,6 +123,9 @@ data class WidebandSnapshot(
         result = 31 * result + bufferedSamples
         result = 31 * result + noiseFloorDb.hashCode()
         result = 31 * result + fftDb.contentHashCode()
+        for (row in slotState) {
+            result = 31 * result + row.contentHashCode()
+        }
         result = 31 * result + channels.hashCode()
         result = 31 * result + sourceLabel.hashCode()
         return result

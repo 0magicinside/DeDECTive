@@ -58,7 +58,7 @@ class SdrCaptureService : Service() {
     private fun promoteToForeground(status: String) {
         ensureChannel()
         val notification = buildNotification(status)
-        runCatching {
+        try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -69,6 +69,9 @@ class SdrCaptureService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
             inForeground = true
+        } catch (t: Throwable) {
+            android.util.Log.e("SdrCaptureService", "startForeground failed: ${t.message}", t)
+            runCatching { stopSelf() }
         }
     }
 
@@ -101,8 +104,10 @@ class SdrCaptureService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("DeDECTive Active")
             .setContentText(status)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_sdr)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(pi)
             .build()
     }

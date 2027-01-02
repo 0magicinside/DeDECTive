@@ -180,6 +180,15 @@ private fun DeDectiveApp(
         ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
 
         val activity = context as? ComponentActivity
+        activity?.intent?.let { initialIntent ->
+            if (initialIntent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
+                val dev = extractUsbDevice(initialIntent)
+                if (dev == null || UsbSdrDetector.isSupportedSdr(dev.vendorId, dev.productId)) {
+                    viewModel.onUsbDeviceAttached(dev?.deviceName)
+                }
+                initialIntent.action = Intent.ACTION_MAIN
+            }
+        }
         val newIntentListener = androidx.core.util.Consumer<Intent> { intent ->
             if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
                 val dev = extractUsbDevice(intent)

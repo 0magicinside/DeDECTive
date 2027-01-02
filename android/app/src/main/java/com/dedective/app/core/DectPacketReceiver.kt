@@ -82,6 +82,8 @@ class DectPacketReceiver(
         var hasLastSample = false
         var lastPacketSample = 0L
         var cipherActive = false
+        var sawMtCipher = false
+        var mtCipherActive = false
         var cipherAlgo = 0
         var dscSupported = false
         var dsaa2Supported = false
@@ -130,7 +132,19 @@ class DectPacketReceiver(
         if (key != null && (key.size == 8 || key.size == 16)) {
             val algo = if (key.size == 16) 0x02 else 0x01
             for (p in parts) {
-                if (p.active && p.cipherAlgo == 0) p.cipherAlgo = algo
+                if (!p.active) continue
+                if (p.cipherAlgo == 0) p.cipherAlgo = algo
+                // Match C++ set_default_cipher_key(..., enable_decrypt = true):
+                // enable decryption immediately even if tuned mid-call after MT START
+                if (!p.sawMtCipher || p.mtCipherActive) {
+                    p.cipherActive = true
+                }
+            }
+        } else {
+            for (p in parts) {
+                if (p.active) {
+                    p.cipherActive = if (p.sawMtCipher) p.mtCipherActive else false
+                }
             }
         }
     }
@@ -167,6 +181,8 @@ class DectPacketReceiver(
         ps.hasLastSample = false
         ps.lastPacketSample = 0L
         ps.cipherActive = false
+        ps.sawMtCipher = false
+        ps.mtCipherActive = false
         ps.cipherAlgo = 0
         ps.dscSupported = false
         ps.dsaa2Supported = false
@@ -349,6 +365,7 @@ class DectPacketReceiver(
         val key = defaultKey
         if (key != null && (key.size == 8 || key.size == 16)) {
             chosen.cipherAlgo = if (key.size == 16) 0x02 else 0x01
+            chosen.cipherActive = true
         }
         return chosen
     }
@@ -458,16 +475,22 @@ class DectPacketReceiver(
                 val mtHdr = (afield[1].toInt() ushr 4) and 0x0F
                 val mtCmd = afield[1].toInt() and 0x0F
                 if (mtHdr == 5) {
-                    val nextActive = when (mtCmd) {
+                    val parsedCmd: Boolean? = when (mtCmd) {
                         0x1, 0x9, 0x2, 0xA -> true
                         0x5, 0x6, 0xB -> false
-                        else -> ps.cipherActive
+                        else -> null
                     }
-                    if (nextActive != ps.cipherActive) {
-                        ps.cipherActive = nextActive
-                        paired?.cipherActive = nextActive
-                        if (nextActive) {
-                            ps.audit.onCipherEnabled(ps.rxId, onAuditEntry)
+                    if (parsedCmd != null) {
+                        ps.sawMtCipher = true
+                        ps.mtCipherActive = parsedCmd
+                        paired?.sawMtCipher = true
+                        paired?.mtCipherActive = parsedCmd
+                        if (parsedCmd != ps.cipherActive) {
+                            ps.cipherActive = parsedCmd
+                            paired?.cipherActive = parsedCmd
+                            if (parsedCmd) {
+                                ps.audit.onCipherEnabled(ps.rxId, onAuditEntry)
+                            }
                         }
                     }
                 }
@@ -540,9 +563,11 @@ class DectPacketReceiver(
                     ps.audit.checkIv(ivAud, if (isPp) 1 else 0, ps.rxId, onAuditEntry)
                 }
 
-                // Forward encrypted P32 B-field to live keystream collector when no key is loaded
+                // Forward P32 B-field to live keystream collector when no key is loaded
+                // (includes mid-call joins where MT START occurred before tuning, matching dedective_jni.c)
                 val activeKey = defaultKey
-                if (!isD80 && activeKey == null && auth.cipherActive && auth.mfnSynced) {
+                if (!isD80 && activeKey == null && ps.voicePresent && auth.mfnSynced &&
+                    (auth.cipherActive || !auth.sawMtCipher)) {
                     val ivKs = DscCipher.buildIvBasic(fn, auth.multiframeNum)
                     onCipheredBfield?.invoke(ivKs, isPp, bRaw)
                 }
