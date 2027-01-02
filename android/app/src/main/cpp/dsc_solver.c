@@ -38,6 +38,19 @@ static inline uint32_t combine_fn(uint32_t s6, uint32_t c) {
 /* Precomputed linear maps: key[0..63] -> state bit at clock t */
 static uint64_t g_key_map[3][260][2]; /* [reg][clock][bit0..1] -> 64-bit key mask */
 static bool     g_maps_ready = false;
+static volatile int g_dsc_cancel_flag = 0;
+
+void dsc_solver_request_cancel(void) {
+    __atomic_store_n(&g_dsc_cancel_flag, 1, __ATOMIC_RELAXED);
+}
+
+void dsc_solver_reset_cancel(void) {
+    __atomic_store_n(&g_dsc_cancel_flag, 0, __ATOMIC_RELAXED);
+}
+
+bool dsc_solver_is_cancelled(void) {
+    return __atomic_load_n(&g_dsc_cancel_flag, __ATOMIC_RELAXED) != 0;
+}
 
 static void init_key_maps(void) {
     if (g_maps_ready) return;
@@ -205,6 +218,7 @@ static bool search_nullspace(const uint64_t pivot_row[KEY_BITS],
         #pragma omp atomic read
         local_found = found;
         if (local_found) continue;
+        if ((idx & 0xFFULL) == 0ULL && dsc_solver_is_cancelled()) continue;
 
         uint64_t key_slice[KEY_BITS];
         memset(key_slice, 0, sizeof(key_slice));
@@ -606,6 +620,7 @@ static bool jrc_recover_key(const dsc_ks_sample_t *samples,
     size_t try_k = (merged_cnt < JRC_TOP_K) ? merged_cnt : JRC_TOP_K;
 
     for (size_t c = 0; c < try_k; c++) {
+        if (dsc_solver_is_cancelled()) return false;
         uint64_t pivot_row[KEY_BITS];
         uint8_t  pivot_rhs[KEY_BITS];
         memset(pivot_row, 0, sizeof(pivot_row));
@@ -638,9 +653,11 @@ static bool jrc_recover_key(const dsc_ks_sample_t *samples,
 static bool recover_key_typed(const dsc_ks_sample_t *samples,
                               size_t sample_count,
                               uint8_t ck_out[DSC_KEY_BYTES]) {
+    if (sample_count < 16 || dsc_solver_is_cancelled()) return false;
     if (jrc_recover_key(samples, sample_count, ck_out)) {
         return true;
     }
+    if (dsc_solver_is_cancelled()) return false;
     bool is_b_silence = (samples[0].type == DSC_SAMPLE_B_SILENCE);
     int  min_clk = is_b_silence ? 204 : 102;
     int  max_clk = min_clk + NUM_WIN - 1;
@@ -652,6 +669,10 @@ static bool recover_key_typed(const dsc_ks_sample_t *samples,
     if (!scores) return false;
 
     for (size_t s = 0; s < sample_count; s++) {
+        if ((s & 0x3Fu) == 0u && dsc_solver_is_cancelled()) {
+            free(scores);
+            return false;
+        }
         uint8_t iv_s6[3][NUM_WIN];
         compute_iv_states(samples[s].iv, min_clk, max_clk, iv_s6);
 
@@ -767,6 +788,7 @@ static bool recover_key_typed(const dsc_ks_sample_t *samples,
         /* Try ranked 34-equation system (2^30) + 1-bit flips of weakest 8 equations */
         int max_flips = (sel_count > 8) ? 8 : sel_count;
         for (int flip = -1; flip < max_flips; flip++) {
+            if (dsc_solver_is_cancelled()) return false;
             memset(pivot_row, 0, sizeof(pivot_row));
             memset(pivot_rhs, 0, sizeof(pivot_rhs));
             for (int e = 0; e < sel_count; e++) {
@@ -778,8 +800,8 @@ static bool recover_key_typed(const dsc_ks_sample_t *samples,
             for (int col = 0; col < KEY_BITS; col++) {
                 if (pivot_row[col] == 0ULL) free_cols[num_free++] = col;
             }
-            if (search_nullspace(pivot_row, pivot_rhs, free_cols, num_free,
-                                 samples, verify_count, ck_out)) {
+            if (num_free <= 34 && search_nullspace(pivot_row, pivot_rhs, free_cols, num_free,
+                                                   samples, verify_count, ck_out)) {
                 return true;
             }
         }
@@ -796,8 +818,9 @@ static bool recover_key_typed(const dsc_ks_sample_t *samples,
     for (int col = 0; col < KEY_BITS; col++) {
         if (pivot_row[col] == 0ULL) free_cols[num_free++] = col;
     }
-return search_nullspace(pivot_row, pivot_rhs, free_cols, num_free,
-                        samples, verify_count, ck_out);
+    if (num_free > 34 || dsc_solver_is_cancelled()) return false;
+    return search_nullspace(pivot_row, pivot_rhs, free_cols, num_free,
+                            samples, verify_count, ck_out);
 }
 
 bool dsc_solver_recover_key(const dsc_ks_sample_t *samples,

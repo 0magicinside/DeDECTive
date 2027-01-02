@@ -47,6 +47,11 @@ bool dsc_solver_benchmark(uint64_t num_keys,
                           double *elapsed_sec_out,
                           double *keys_per_sec_out);
 
+/* Thread-safe cooperative cancellation for long-running OpenMP DSC/DSAA sweeps. */
+void dsc_solver_request_cancel(void);
+void dsc_solver_reset_cancel(void);
+bool dsc_solver_is_cancelled(void);
+
 #ifdef __cplusplus
 }
 #endif

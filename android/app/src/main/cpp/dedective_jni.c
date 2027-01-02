@@ -297,6 +297,20 @@ Java_com_dedective_app_core_NativeCryptoAttack_nativeExtractSilenceKsFromPcap(
         return -3;
     }
 
+    uint32_t magic_le = (uint32_t)ghdr[0] |
+                        ((uint32_t)ghdr[1] << 8) |
+                        ((uint32_t)ghdr[2] << 16) |
+                        ((uint32_t)ghdr[3] << 24);
+    bool big_endian = false;
+    if (magic_le == 0xD4C3B2A1u) {
+        big_endian = true;
+    } else if (magic_le != 0xA1B2C3D4u) {
+        fclose(fp);
+        (*env)->ReleaseStringUTFChars(env, pcapPath, pp);
+        (*env)->ReleaseStringUTFChars(env, outKsPath, kp);
+        return -3;
+    }
+
     dsc_collector_t col;
     if (!dsc_collector_open(&col, NULL, kp)) {
         fclose(fp);
@@ -310,19 +324,25 @@ Java_com_dedective_app_core_NativeCryptoAttack_nativeExtractSilenceKsFromPcap(
         0x2c48u, 0x29c1u, 0x275au, 0x22d3u, 0x3a6cu, 0x3fe5u, 0x317eu, 0x34f7u
     };
 
-    uint32_t mfn_shared  = 0;
-    bool     mfn_synced  = false;
-    uint8_t  last_fn[2]  = {0xFFu, 0xFFu};
-    bool     saw_mt      = false;
-    bool     cipher_on   = false;
+    /* Track MFN, last RFP FN, and MT cipher state independently per duplex TDMA slot pair (0..11)
+     * so neighbor base stations or unsynced idle slots on the same carrier never corrupt call MFN. */
+    uint32_t mfn_pair[12]        = {0};
+    bool     mfn_synced_pair[12] = {false};
+    uint8_t  last_rfp_fn[12];
+    bool     saw_mt_pair[12]     = {false};
+    bool     cipher_on_pair[12]  = {false};
+    uint32_t fallback_mfn        = 0;
+    bool     fallback_mfn_synced = false;
+    memset(last_rfp_fn, 0xFF, sizeof(last_rfp_fn));
+
     uint8_t  pkt[512];
     uint8_t  rhdr[16];
 
     while (fread(rhdr, 1, 16, fp) == 16) {
-        uint32_t incl_len = (uint32_t)rhdr[8] |
-                            ((uint32_t)rhdr[9] << 8) |
-                            ((uint32_t)rhdr[10] << 16) |
-                            ((uint32_t)rhdr[11] << 24);
+        if (dsc_solver_is_cancelled()) break;
+        uint32_t incl_len = big_endian
+            ? (((uint32_t)rhdr[8] << 24) | ((uint32_t)rhdr[9] << 16) | ((uint32_t)rhdr[10] << 8) | (uint32_t)rhdr[11])
+            : ((uint32_t)rhdr[8] | ((uint32_t)rhdr[9] << 8) | ((uint32_t)rhdr[10] << 16) | ((uint32_t)rhdr[11] << 24));
         if (incl_len > sizeof(pkt)) {
             if (fseek(fp, (long)incl_len, SEEK_CUR) != 0) break;
             continue;
@@ -344,43 +364,53 @@ Java_com_dedective_app_core_NativeCryptoAttack_nativeExtractSilenceKsFromPcap(
         uint16_t recv_rcrc = ((uint16_t)pkt[30] << 8) | (uint16_t)pkt[31];
         if (rcrc != recv_rcrc) continue;
 
+        uint8_t slot = pkt[16] % 24u;
+        uint8_t pair = slot % 12u;
         uint8_t fn = pkt[17] & 0x0Fu;
         bool is_pp = (pkt[22] == 0x16u && pkt[23] == 0x75u);
-        int d = is_pp ? 1 : 0;
-        if (!is_pp && last_fn[0] != 0xFFu && fn < last_fn[0] && mfn_synced) {
-            mfn_shared = (mfn_shared + 1u) & 0xFFFFFFu;
+
+        if (!is_pp) {
+            if (last_rfp_fn[pair] != 0xFFu && fn < last_rfp_fn[pair] && mfn_synced_pair[pair]) {
+                mfn_pair[pair] = (mfn_pair[pair] + 1u) & 0xFFFFFFu;
+                fallback_mfn = mfn_pair[pair];
+            }
+            last_rfp_fn[pair] = fn;
         }
-        last_fn[d] = fn;
 
         uint8_t ta = (pkt[24] >> 5) & 0x07u;
         if (ta == 4u) {
             /* Qt system info: qh == 6 carries authoritative 24-bit MFN in pkt[27..29] */
             uint8_t qh = (pkt[25] >> 4) & 0x0Fu;
             if (qh == 6u) {
-                mfn_shared = ((uint32_t)pkt[27] << 16) |
-                             ((uint32_t)pkt[28] << 8)  |
-                             (uint32_t)pkt[29];
-                mfn_synced = true;
+                uint32_t mfn_val = ((uint32_t)pkt[27] << 16) |
+                                   ((uint32_t)pkt[28] << 8)  |
+                                   (uint32_t)pkt[29];
+                mfn_pair[pair] = mfn_val;
+                mfn_synced_pair[pair] = true;
+                fallback_mfn = mfn_val;
+                fallback_mfn_synced = true;
             }
         } else if (ta == 2u) {
             /* MT encryption control (mtHdr == 5) */
             uint8_t mt_hdr = (pkt[25] >> 4) & 0x0Fu;
             uint8_t mt_cmd = pkt[25] & 0x0Fu;
             if (mt_hdr == 5u) {
-                saw_mt = true;
+                saw_mt_pair[pair] = true;
                 if (mt_cmd == 0x1u || mt_cmd == 0x9u || mt_cmd == 0x2u || mt_cmd == 0xAu) {
-                    cipher_on = true;
+                    cipher_on_pair[pair] = true;
                 } else if (mt_cmd == 0x5u || mt_cmd == 0x6u || mt_cmd == 0xBu) {
-                    cipher_on = false;
+                    cipher_on_pair[pair] = false;
                 }
             }
         }
 
         bool voice_present = ((pkt[24] >> 1) & 0x07u) == 0u;
-        if (!mfn_synced || !voice_present) continue;
-        if (saw_mt && !cipher_on) continue;
+        bool has_mfn = mfn_synced_pair[pair] || fallback_mfn_synced;
+        if (!has_mfn || !voice_present) continue;
+        if (saw_mt_pair[pair] && !cipher_on_pair[pair]) continue;
 
-        uint64_t iv = dsc_build_iv_basic(fn, mfn_shared);
+        uint32_t active_mfn = mfn_synced_pair[pair] ? mfn_pair[pair] : fallback_mfn;
+        uint64_t iv = dsc_build_iv_basic(fn, active_mfn);
         dsc_direction_t dir = is_pp ? DSC_DIR_PP_TO_FP : DSC_DIR_FP_TO_PP;
         dsc_collector_try_b_silence(&col, iv, dir, &pkt[32]);
     }
@@ -391,6 +421,22 @@ Java_com_dedective_app_core_NativeCryptoAttack_nativeExtractSilenceKsFromPcap(
     (*env)->ReleaseStringUTFChars(env, pcapPath, pp);
     (*env)->ReleaseStringUTFChars(env, outKsPath, kp);
     return extracted;
+}
+
+JNIEXPORT void JNICALL
+Java_com_dedective_app_core_NativeCryptoAttack_nativeRequestCancel(
+        JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    dsc_solver_request_cancel();
+}
+
+JNIEXPORT void JNICALL
+Java_com_dedective_app_core_NativeCryptoAttack_nativeResetCancel(
+        JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    dsc_solver_reset_cancel();
 }
 
 JNIEXPORT jstring JNICALL

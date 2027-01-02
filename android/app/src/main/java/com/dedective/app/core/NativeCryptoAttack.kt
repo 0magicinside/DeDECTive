@@ -56,4 +56,8 @@ object NativeCryptoAttack {
     ): Boolean
 
     external fun nativeBenchmark(log2Keys: Int): String
+
+    external fun nativeRequestCancel()
+
+    external fun nativeResetCancel()
 }
