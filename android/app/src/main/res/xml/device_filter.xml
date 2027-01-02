@@ -26,6 +26,24 @@
     <usb-device vendor-id="6235" product-id="1664" />
     <!-- Genius TVGo (0x0458:0x707F) -->
     <usb-device vendor-id="1112" product-id="28799" />
+    <!-- Afatech / EzCap / GigaByte / KWorld RTL2832U + E4000 (0x1B80) -->
+    <usb-device vendor-id="7040" product-id="54163" />
+    <usb-device vendor-id="7040" product-id="54164" />
+    <usb-device vendor-id="7040" product-id="54165" />
+    <usb-device vendor-id="7040" product-id="54167" />
+    <usb-device vendor-id="7040" product-id="54168" />
+    <usb-device vendor-id="7040" product-id="54173" />
+    <usb-device vendor-id="7040" product-id="54180" />
+    <usb-device vendor-id="7040" product-id="54184" />
+    <usb-device vendor-id="7040" product-id="54191" />
+    <usb-device vendor-id="7040" product-id="54192" />
+    <!-- G-Tek / MyGica / Prolectrix RTL2832U + E4000 (0x1F4D) -->
+    <usb-device vendor-id="8013" product-id="47107" />
+    <usb-device vendor-id="8013" product-id="51203" />
+    <usb-device vendor-id="8013" product-id="53894" />
+    <usb-device vendor-id="8013" product-id="55299" />
     <!-- Analog Devices ADALM-PlutoSDR (0x0456:0xB673) -->
     <usb-device vendor-id="1110" product-id="46707" />
+    <!-- SDRplay RSP family (0x1DF7) -->
+    <usb-device vendor-id="7671" />
 </resources>

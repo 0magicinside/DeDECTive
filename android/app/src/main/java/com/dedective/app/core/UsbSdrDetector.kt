@@ -70,12 +70,12 @@ object UsbSdrDetector {
         }
     }
 
-    fun inspectConnectedSdrs(context: Context): List<UsbDeviceDiagnostic> {
+    fun inspectConnectedSdrs(context: Context, probeOpen: Boolean = true): List<UsbDeviceDiagnostic> {
         val manager = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return emptyList()
         val devices = manager.deviceList ?: return emptyList()
         return devices.values.mapNotNull { dev ->
             val matchedType = classify(dev.vendorId, dev.productId) ?: return@mapNotNull null
-            buildDiagnostic(manager, dev, matchedType)
+            buildDiagnostic(manager, dev, matchedType, probeOpen)
         }
     }
 
@@ -97,14 +97,19 @@ object UsbSdrDetector {
     private fun buildDiagnostic(
         manager: UsbManager,
         dev: UsbDevice,
-        type: SourceType
+        type: SourceType,
+        probeOpen: Boolean
     ): UsbDeviceDiagnostic {
         val hasPerm = manager.hasPermission(dev)
         var opened = false
         var fdOk = false
         var note = "USB permission required — tap Request Permission."
 
-        if (hasPerm) {
+        if (hasPerm && !probeOpen) {
+            opened = true
+            fdOk = true
+            note = "USB-OTG SDR session currently active (skipping duplicate FD probe)."
+        } else if (hasPerm) {
             runCatching {
                 val conn = manager.openDevice(dev)
                 if (conn != null) {

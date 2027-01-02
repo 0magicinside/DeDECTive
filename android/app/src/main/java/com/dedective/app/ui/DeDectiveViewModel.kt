@@ -316,11 +316,14 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         val src = runCatching { SourceType.valueOf(srcName) }.getOrDefault(SourceType.AUTO)
         val bfName = prefs.getString("bfieldFormat", BFieldFormat.UNPROTECTED.name) ?: BFieldFormat.UNPROTECTED.name
         val bf = runCatching { BFieldFormat.valueOf(bfName) }.getOrDefault(BFieldFormat.UNPROTECTED)
+        val savedDisclaimer = prefs.getBoolean("disclaimerAccepted", false)
         val savedAudioEnabled = prefs.getBoolean("audioEnabled", true)
         val savedAudioVolume = prefs.getFloat("audioVolume", 0.8f).coerceIn(0f, 1f)
         audioTrack.applyGain(savedAudioEnabled, false, savedAudioVolume)
         _uiState.update { st ->
             st.copy(
+                disclaimerAccepted = savedDisclaimer,
+                showDisclaimerDialog = !savedDisclaimer,
                 activeBand = band,
                 selectedSource = src,
                 rtlPpm = prefs.getInt("rtlPpm", 0).coerceIn(-120, 120),
@@ -351,6 +354,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     private fun savePrefs() {
         val st = _uiState.value
         prefs.edit()
+            .putBoolean("disclaimerAccepted", st.disclaimerAccepted)
             .putString("activeBand", st.activeBand.name)
             .putString("selectedSource", st.selectedSource.name)
             .putInt("rtlPpm", st.rtlPpm)
@@ -407,6 +411,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun acceptDisclaimer() {
         _uiState.update { it.copy(disclaimerAccepted = true, showDisclaimerDialog = false) }
+        savePrefs()
     }
 
     fun reopenDisclaimer() {
@@ -418,8 +423,9 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun refreshUsbDevices() {
+        val canProbeFd = _uiState.value.mode == CaptureMode.IDLE || !activeIsUsb
         val found = UsbSdrDetector.scanConnectedSdrs(getApplication())
-        val diagnostics = UsbSdrDetector.inspectConnectedSdrs(getApplication())
+        val diagnostics = UsbSdrDetector.inspectConnectedSdrs(getApplication(), probeOpen = canProbeFd)
         _uiState.update { state ->
             state.copy(
                 connectedSdrs = found,
@@ -2551,6 +2557,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    @Volatile private var importedPcapCacheFile: File? = null
+
     fun loadPcapFile(uri: Uri) {
         val displayName = resolveDisplayName(uri) ?: "capture.pcap"
         val explicitKey = activeKeyBytes?.takeIf { it.size == 8 || it.size == 16 }
@@ -2564,9 +2572,14 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             try {
                 val summary = withContext(Dispatchers.IO) {
-                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { stream ->
-                        DectPcapReader.parse(stream, explicitKey)
+                    val staged = File(getApplication<Application>().cacheDir, "imported_inspector.pcap")
+                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
+                        staged.outputStream().use { out -> input.copyTo(out) }
                     } ?: error("Unable to open selected PCAP file")
+                    importedPcapCacheFile = staged
+                    staged.inputStream().use { stream ->
+                        DectPcapReader.parse(stream, explicitKey)
+                    }
                 }
 
                 // Project PCAP packet statistics onto channel list and 10x24 slot grid
@@ -2623,6 +2636,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun clearPcapInspector() {
+        runCatching { importedPcapCacheFile?.delete() }
+        importedPcapCacheFile = null
         _uiState.update {
             it.copy(
                 pcapSummary = null,
@@ -2634,6 +2649,10 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
     }
+
+    private fun resolvePcapForSolver(): File? =
+        getExportFile(_uiState.value.pcapFileName)
+            ?: importedPcapCacheFile?.takeIf { it.exists() && it.length() > 24L }
 
     fun getExportFile(fileName: String): File? {
         if (wavWriter?.file?.name == fileName) {
@@ -2687,7 +2706,17 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     fun updateRecoveryPinStart(v: String) = _uiState.update { it.copy(recoveryPinStart = v.filter(Char::isDigit)) }
     fun updateRecoveryPinEnd(v: String) = _uiState.update { it.copy(recoveryPinEnd = v.filter(Char::isDigit)) }
 
+    private suspend fun prepareNativeRecovery(prevJob: Job?) {
+        prevJob?.join()
+        if (NativeCryptoAttack.isLoaded) {
+            NativeCryptoAttack.nativeResetCancel()
+        }
+    }
+
     fun cancelRecoveryTask() {
+        if (NativeCryptoAttack.isLoaded) {
+            NativeCryptoAttack.nativeRequestCancel()
+        }
         recoveryJob?.cancel()
         recoveryJob = null
         _uiState.update { it.copy(recoveryBusy = false, recoveryStatus = "Cancelled") }
@@ -2702,12 +2731,15 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun runCryptoBenchmark() {
         if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
-        recoveryJob?.cancel()
+        val prev = recoveryJob
+        prev?.cancel()
         _uiState.update { it.copy(recoveryBusy = true, recoveryStatus = "Running 2^22 DSC + 100k DSAA benchmark...") }
         recoveryJob = viewModelScope.launch {
+            prepareNativeRecovery(prev)
             val res = withContext(Dispatchers.Default) {
                 NativeCryptoAttack.nativeBenchmark(22)
             }
+            if (!isActive) return@launch
             _uiState.update {
                 it.copy(
                     recoveryBusy = false,
@@ -2721,7 +2753,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     fun runDscSolveFromKsUri(uri: Uri) {
         if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
         val name = resolveDisplayName(uri) ?: "capture_ks.bin"
-        recoveryJob?.cancel()
+        val prev = recoveryJob
+        prev?.cancel()
         _uiState.update {
             it.copy(
                 recoveryBusy = true,
@@ -2731,6 +2764,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         recoveryJob = viewModelScope.launch {
+            prepareNativeRecovery(prev)
             val ck = withContext(Dispatchers.IO) {
                 val tmp = File(getApplication<Application>().cacheDir, "active_ks.bin")
                 getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
@@ -2738,6 +2772,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 } ?: return@withContext null
                 NativeCryptoAttack.nativeSolveKs(tmp.absolutePath)
             }
+            if (!isActive) return@launch
             _uiState.update {
                 if (ck != null) {
                     it.copy(
@@ -2763,7 +2798,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update { it.copy(recoveryStatus = "No live keystream samples collected yet. Tune to an encrypted channel first.") }
             return
         }
-        recoveryJob?.cancel()
+        val prev = recoveryJob
+        prev?.cancel()
         _uiState.update {
             it.copy(
                 recoveryBusy = true,
@@ -2773,9 +2809,11 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         recoveryJob = viewModelScope.launch {
+            prepareNativeRecovery(prev)
             val ck = withContext(Dispatchers.Default) {
                 NativeCryptoAttack.nativeSolveKs(liveKs.absolutePath)
             }
+            if (!isActive) return@launch
             _uiState.update {
                 if (ck != null) {
                     it.copy(
@@ -2787,7 +2825,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 } else {
                     it.copy(
                         recoveryBusy = false,
-                        recoveryStatus = "No key found yet (${it.liveKsSamplesCount} samples)"
+                        recoveryStatus = "No key found yet (${it.liveKsSamplesCount} samples; ≥16 silence frames needed for non-default CK)"
                     )
                 }
             }
@@ -2801,23 +2839,30 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun runDscSolveFromCapturePcap() {
         if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
-        val pcapFile = getExportFile(_uiState.value.pcapFileName)
+        val pcapFile = resolvePcapForSolver()
         if (pcapFile == null) {
             _uiState.update {
-                it.copy(recoveryStatus = "No recorded PCAP found (${it.pcapFileName}). Record a PCAP first.")
+                it.copy(recoveryStatus = "No recorded or opened PCAP found. Record or open a PCAP first.")
             }
             return
         }
-        recoveryJob?.cancel()
+        val labelName = if (pcapFile === importedPcapCacheFile) {
+            _uiState.value.loadedPcapName ?: pcapFile.name
+        } else {
+            pcapFile.name
+        }
+        val prev = recoveryJob
+        prev?.cancel()
         _uiState.update {
             it.copy(
                 recoveryBusy = true,
                 recoveredCkHex = "",
                 recoveryOutput = "",
-                recoveryStatus = "Extracting B-silence samples from ${pcapFile.name} & solving..."
+                recoveryStatus = "Extracting B-silence samples from $labelName & solving..."
             )
         }
         recoveryJob = viewModelScope.launch {
+            prepareNativeRecovery(prev)
             val result = withContext(Dispatchers.Default) {
                 val tmpKs = File(getApplication<Application>().cacheDir, "pcap_extracted_ks.bin")
                 val count = NativeCryptoAttack.nativeExtractSilenceKsFromPcap(
@@ -2831,23 +2876,24 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     Pair(count, ck)
                 }
             }
+            if (!isActive) return@launch
             val count = result.first
             val ck = result.second
             _uiState.update {
                 when {
                     count <= 0 -> it.copy(
                         recoveryBusy = false,
-                        recoveryStatus = "Failed to extract DECT B-field samples from ${pcapFile.name} (code=$count)"
+                        recoveryStatus = "No encrypted voice B-field samples with Qt MFN sync found in $labelName"
                     )
                     ck != null -> it.copy(
                         recoveryBusy = false,
-                        recoveryStatus = "Recovered key from $count PCAP samples",
+                        recoveryStatus = "Recovered key from $count PCAP samples ($labelName)",
                         recoveryOutput = "CK: $ck",
                         recoveredCkHex = ck
                     )
                     else -> it.copy(
                         recoveryBusy = false,
-                        recoveryStatus = "Extracted $count silence samples, but no key matched (need more known-plaintext)"
+                        recoveryStatus = "Extracted $count silence samples from $labelName, but no key matched (need more known-plaintext)"
                     )
                 }
             }
@@ -2857,7 +2903,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     fun runPinSweep() {
         if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
         val s = _uiState.value
-        recoveryJob?.cancel()
+        val prev = recoveryJob
+        prev?.cancel()
         _uiState.update {
             it.copy(
                 recoveryBusy = true,
@@ -2867,6 +2914,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         recoveryJob = viewModelScope.launch {
+            prepareNativeRecovery(prev)
             val res = withContext(Dispatchers.Default) {
                 NativeCryptoAttack.nativePinSweep(
                     s.recoveryRsPairHex,
@@ -2875,6 +2923,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     s.recoveryRes1Hex
                 )
             }
+            if (!isActive) return@launch
             val ck = res?.substringAfter("CK:", "")?.takeIf { it.length == 16 } ?: ""
             _uiState.update {
                 it.copy(
@@ -2890,7 +2939,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     fun runPrngSweep() {
         if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
         val s = _uiState.value
-        recoveryJob?.cancel()
+        val prev = recoveryJob
+        prev?.cancel()
         _uiState.update {
             it.copy(
                 recoveryBusy = true,
@@ -2900,6 +2950,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         recoveryJob = viewModelScope.launch {
+            prepareNativeRecovery(prev)
             val res = withContext(Dispatchers.Default) {
                 NativeCryptoAttack.nativePrngSweep(
                     s.recoveryPinOrAc,
@@ -2908,6 +2959,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     s.recoveryRes1Hex
                 )
             }
+            if (!isActive) return@launch
             val ck = res?.substringAfter("CK:", "")?.takeIf { it.length == 16 } ?: ""
             _uiState.update {
                 it.copy(
@@ -2925,7 +2977,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
         val s = _uiState.value
         val start = s.recoveryPinStart.toIntOrNull()?.coerceIn(0, 9999) ?: 0
         val end = s.recoveryPinEnd.toIntOrNull()?.coerceIn(start, 9999) ?: 9999
-        recoveryJob?.cancel()
+        val prev = recoveryJob
+        prev?.cancel()
         _uiState.update {
             it.copy(
                 recoveryBusy = true,
@@ -2935,6 +2988,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         recoveryJob = viewModelScope.launch {
+            prepareNativeRecovery(prev)
             val res = withContext(Dispatchers.Default) {
                 NativeCryptoAttack.nativeComboSweep(
                     s.recoveryRsAuthHex,
@@ -2944,6 +2998,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                     end
                 )
             }
+            if (!isActive) return@launch
             val ck = res?.substringAfter("CK:", "")?.takeIf { it.length == 16 } ?: ""
             _uiState.update {
                 it.copy(
@@ -2959,7 +3014,8 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     fun runAutoRecover() {
         if (!NativeCryptoAttack.isLoaded || _uiState.value.recoveryBusy) return
         val s = _uiState.value
-        recoveryJob?.cancel()
+        val prev = recoveryJob
+        prev?.cancel()
         _uiState.update {
             it.copy(
                 recoveryBusy = true,
@@ -2969,6 +3025,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         recoveryJob = viewModelScope.launch {
+            prepareNativeRecovery(prev)
             val tried = mutableListOf<String>()
             var matchedStatus: String? = null
             var matchedOutput = ""
@@ -2979,7 +3036,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 s.recoveryRes1Hex.trim().length == 8
 
             // 1. Fast 4-digit PIN sweep (if RS_pairing + auth fields present)
-            if (hasAuth && s.recoveryRsPairHex.trim().length == 16) {
+            if (isActive && hasAuth && s.recoveryRsPairHex.trim().length == 16) {
                 tried += "PIN Sweep"
                 _uiState.update { it.copy(recoveryStatus = "Auto Recover [1/4]: 4-digit PIN sweep...") }
                 val res = withContext(Dispatchers.Default) {
@@ -2999,7 +3056,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             // 2. OpenMP vendor_A_PRNG sweep (user PIN/AC first, then top DECT default PINs)
-            if (matchedCk.isEmpty() && hasAuth) {
+            if (isActive && matchedCk.isEmpty() && hasAuth) {
                 val topDefaultPins = listOf(
                     "0000", "1234", "1111", "9999", "0001",
                     "2222", "3333", "4444", "5555", "6666",
@@ -3040,7 +3097,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
 
             // 3. DSC Keystream solver on live captured B-fields
             val liveKs = File(exportsDir(), "live_ks.bin")
-            if (matchedCk.isEmpty() && liveKs.exists() && liveKs.length() >= 49L) {
+            if (isActive && matchedCk.isEmpty() && liveKs.exists() && liveKs.length() >= 49L) {
                 tried += "Live DSC Solver"
                 _uiState.update { it.copy(recoveryStatus = "Auto Recover [3/4]: DSC solver on live buffer...") }
                 val res = withContext(Dispatchers.Default) {
@@ -3053,11 +3110,16 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
 
-            // 4. DSC Keystream solver on recorded PCAP
-            val pcapFile = getExportFile(s.pcapFileName)
-            if (matchedCk.isEmpty() && pcapFile != null && pcapFile.length() > 24L) {
+            // 4. DSC Keystream solver on recorded or opened PCAP
+            val pcapFile = resolvePcapForSolver()
+            if (isActive && matchedCk.isEmpty() && pcapFile != null && pcapFile.length() > 24L) {
+                val labelName = if (pcapFile === importedPcapCacheFile) {
+                    s.loadedPcapName ?: pcapFile.name
+                } else {
+                    pcapFile.name
+                }
                 tried += "PCAP DSC Solver"
-                _uiState.update { it.copy(recoveryStatus = "Auto Recover [4/4]: extracting & solving from PCAP...") }
+                _uiState.update { it.copy(recoveryStatus = "Auto Recover [4/4]: extracting & solving from $labelName...") }
                 val tmpKs = File(getApplication<Application>().cacheDir, "auto_pcap_ks.bin")
                 val res = withContext(Dispatchers.Default) {
                     val count = NativeCryptoAttack.nativeExtractSilenceKsFromPcap(
@@ -3068,11 +3130,12 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 if (res != null && res.length == 16) {
                     matchedStatus = "Auto Recover: PCAP DSC key recovered & applied"
-                    matchedOutput = "CK:$res (${pcapFile.name})"
+                    matchedOutput = "CK:$res ($labelName)"
                     matchedCk = res
                 }
             }
 
+            if (!isActive) return@launch
             if (matchedCk.isNotEmpty()) {
                 _uiState.update {
                     it.copy(
@@ -3085,7 +3148,7 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
                 applyRecoveredKey()
             } else {
                 val summary = if (tried.isEmpty()) {
-                    "Auto Recover: no inputs available (capture encrypted B-fields, record PCAP, or enter auth fields)"
+                    "Auto Recover: no inputs available (capture encrypted B-fields, record/open PCAP, or enter auth fields)"
                 } else {
                     "Auto Recover: no key found (tried: ${tried.joinToString(", ")})"
                 }
@@ -3102,6 +3165,9 @@ class DeDectiveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        if (NativeCryptoAttack.isLoaded) {
+            NativeCryptoAttack.nativeRequestCancel()
+        }
         ppmJob?.cancel()
         recoveryJob?.cancel()
         playbackJob?.cancel()

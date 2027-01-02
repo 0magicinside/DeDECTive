@@ -1,4 +1,5 @@
 #include "dsaa_attack.h"
+#include "dsc_solver.h"
 #include <stdio.h>
 #include <string.h>
 #ifdef _OPENMP
@@ -115,13 +116,13 @@ bool dsaa_search_vendor_a_prng(const uint8_t *ac,
         int lf = 0;
         #pragma omp atomic read
         lf = found;
-        if (lf) continue;
+        if (lf || dsc_solver_is_cancelled()) continue;
 
         for (uint32_t cnt = 0; cnt < 65536u; cnt++) {
             if ((cnt & 0x3FFu) == 0u) {
                 #pragma omp atomic read
                 lf = found;
-                if (lf) break;
+                if (lf || dsc_solver_is_cancelled()) break;
             }
             uint8_t rs_pair[8];
             uint8_t cand_ck[DSC_KEY_BYTES];
@@ -163,6 +164,7 @@ bool dsaa_search_combo_pin_prng(const dsaa_auth_capture_t *auth,
     if (pin_min > pin_max) return false;
 
     for (int pin = pin_min; pin <= pin_max; pin++) {
+        if (dsc_solver_is_cancelled()) return false;
         char buf[8];
         snprintf(buf, sizeof(buf), "%04d", pin);
         uint8_t xv = 0;
