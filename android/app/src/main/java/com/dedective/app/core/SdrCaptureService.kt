@@ -20,17 +20,42 @@ import com.dedective.app.R
  * alive when the screen turns off or the app moves to the background.
  */
 class SdrCaptureService : Service() {
+    private var inForeground = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        // Fulfill Android's startForegroundService() contract immediately on creation,
+        // even if stopService() arrives milliseconds later.
+        promoteToForeground("SDR capture & DECT decoder active")
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            if (!inForeground) {
+                promoteToForeground("Stopping SDR capture...")
+            }
             stopForeground(STOP_FOREGROUND_REMOVE)
+            inForeground = false
             stopSelf()
             return START_NOT_STICKY
         }
 
         val status = intent?.getStringExtra(EXTRA_STATUS) ?: "SDR capture & DECT decoder active"
+        promoteToForeground(status)
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        if (inForeground) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            inForeground = false
+        }
+        super.onDestroy()
+    }
+
+    private fun promoteToForeground(status: String) {
         ensureChannel()
         val notification = buildNotification(status)
         runCatching {
@@ -43,8 +68,8 @@ class SdrCaptureService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            inForeground = true
         }
-        return START_STICKY
     }
 
     private fun ensureChannel() {
@@ -97,8 +122,7 @@ class SdrCaptureService : Service() {
 
         fun stop(context: Context) {
             runCatching {
-                val intent = Intent(context, SdrCaptureService::class.java).setAction(ACTION_STOP)
-                context.startService(intent)
+                context.stopService(Intent(context, SdrCaptureService::class.java))
             }
         }
     }

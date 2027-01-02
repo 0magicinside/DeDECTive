@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- HackRF One, Jawbreaker, rad1o (0x1D50) -->
+    <usb-device vendor-id="7504" product-id="24713" />
+    <usb-device vendor-id="7504" product-id="24651" />
+    <usb-device vendor-id="7504" product-id="52245" />
+    <!-- Realtek / Generic / NooElec RTL2832U + E4000 / R820T (0x0BDA:0x2838, 0x2832) -->
+    <usb-device vendor-id="3034" product-id="10296" />
+    <usb-device vendor-id="3034" product-id="10290" />
+    <!-- Terratec Cinergy / Noxon / T Stick E4000 (0x0CCD) -->
+    <usb-device vendor-id="3277" product-id="169" />
+    <usb-device vendor-id="3277" product-id="179" />
+    <usb-device vendor-id="3277" product-id="180" />
+    <usb-device vendor-id="3277" product-id="183" />
+    <usb-device vendor-id="3277" product-id="211" />
+    <usb-device vendor-id="3277" product-id="215" />
+    <usb-device vendor-id="3277" product-id="224" />
+    <!-- Dexatek / Logilink / Digivox E4000 (0x1D19) -->
+    <usb-device vendor-id="7449" product-id="4353" />
+    <usb-device vendor-id="7449" product-id="4354" />
+    <usb-device vendor-id="7449" product-id="4355" />
+    <usb-device vendor-id="7449" product-id="4356" />
+    <!-- Compro Videomate U620F / U650F / U680F E4000 (0x185B) -->
+    <usb-device vendor-id="6235" product-id="1568" />
+    <usb-device vendor-id="6235" product-id="1616" />
+    <usb-device vendor-id="6235" product-id="1664" />
+    <!-- Genius TVGo (0x0458:0x707F) -->
+    <usb-device vendor-id="1112" product-id="28799" />
+    <!-- Analog Devices ADALM-PlutoSDR (0x0456:0xB673) -->
+    <usb-device vendor-id="1110" product-id="46707" />
+</resources>

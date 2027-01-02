@@ -37,6 +37,17 @@ class DectWavWriter(val file: File, private val sampleRateHz: Int = 8_000) : Aut
     }
 
     @Synchronized
+    fun flushHeader() {
+        if (closed) return
+        runCatching {
+            val pos = raf.filePointer
+            raf.seek(0L)
+            raf.write(buildHeader(dataBytesWritten))
+            raf.seek(pos)
+        }
+    }
+
+    @Synchronized
     override fun close() {
         if (closed) return
         closed = true

@@ -59,7 +59,7 @@ class RtlSdrUsbSource(private val context: Context) {
             return false
         }
         val dev = manager.deviceList?.values?.firstOrNull { d ->
-            d.vendorId == 0x0BDA && (d.productId == 0x2838 || d.productId == 0x2832)
+            UsbSdrDetector.isRtlSdr(d.vendorId, d.productId)
         }
         if (dev == null) {
             lastError = "No RTL2832U USB dongle found."

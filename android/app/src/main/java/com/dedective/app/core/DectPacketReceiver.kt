@@ -29,6 +29,7 @@ data class DecodedLivePacket(
     val xcrc: Int,
     val rcrcValid: Boolean,
     val partSnapshot: PartInfo,
+    val activeParts: List<PartInfo>,
     val pcm80: ShortArray?
 )
 
@@ -37,7 +38,7 @@ class DectPacketReceiver(
     private val onAuditEntry: ((AuditLogEntry) -> Unit)? = null,
     private val onAuthEvent: ((DsaaAuthEvent) -> Unit)? = null,
     private val onCipheredBfield: ((iv: Long, isPp: Boolean, bfield: ByteArray) -> Unit)? = null,
-    private val onComfortPcm: ((isPp: Boolean, pcm80: ShortArray) -> Unit)? = null
+    private val onComfortPcm: ((slot: Int, isPp: Boolean, pcm80: ShortArray) -> Unit)? = null
 ) {
     private val dcBlocker = DcBlocker(0.9999f)
     private val phaseDiff = PhaseDiff()
@@ -58,13 +59,18 @@ class DectPacketReceiver(
     private var captureTargetBits = P32_BITS
     private val captureBits = ByteArray(D80_BITS)
     private var captureBitCount = 0
+    private var hasFrameOrigin = false
+    private var frameOriginSample = 0L
 
     // Runtime configuration (updated safely from UI thread via @Volatile)
     @Volatile var d80Enabled: Boolean = false
     @Volatile var bfieldFormat: BFieldFormat = BFieldFormat.UNPROTECTED
     @Volatile private var defaultKey: ByteArray? = null
+    @Volatile var totalValidPackets: Long = 0L
+        private set
 
-    private class LivePartState(val rxId: Int, val type: PartType) {
+    private class LivePartState(val rxId: Int, var type: PartType) {
+        var active = false
         var partIdHex = "??????????"
         var partIdValid = false
         var voicePresent = false
@@ -117,15 +123,15 @@ class DectPacketReceiver(
         )
     }
 
-    private val rfpState = LivePartState(0, PartType.RFP)
-    private val ppState = LivePartState(1, PartType.PP)
+    private val parts = Array(MAX_PARTS) { idx -> LivePartState(idx, PartType.RFP) }
 
     fun setCipherKey(key: ByteArray?) {
         defaultKey = key?.copyOf()
         if (key != null && (key.size == 8 || key.size == 16)) {
             val algo = if (key.size == 16) 0x02 else 0x01
-            if (rfpState.cipherAlgo == 0) rfpState.cipherAlgo = algo
-            if (ppState.cipherAlgo == 0) ppState.cipherAlgo = algo
+            for (p in parts) {
+                if (p.active && p.cipherAlgo == 0) p.cipherAlgo = algo
+            }
         }
     }
 
@@ -142,11 +148,14 @@ class DectPacketReceiver(
         sampleIndex = 0L
         captureSyncSample = 0L
         captureBitCount = 0
-        resetPart(rfpState)
-        resetPart(ppState)
+        hasFrameOrigin = false
+        frameOriginSample = 0L
+        totalValidPackets = 0L
+        for (p in parts) resetPart(p)
     }
 
     private fun resetPart(ps: LivePartState) {
+        ps.active = false
         ps.partIdHex = "??????????"
         ps.partIdValid = false
         ps.voicePresent = false
@@ -266,24 +275,129 @@ class DectPacketReceiver(
         }
     }
 
-    private fun finalizePacket(isPp: Boolean, bitLen: Int, pktSample: Long) {
-        val ps = if (isPp) ppState else rfpState
-        val auth = if (isPp && rfpState.qtSynced) rfpState else ps
-        val isD80 = bitLen >= D80_BITS
+    private fun matchExistingPartByTiming(targetType: PartType, pktSample: Long): LivePartState? {
+        for (p in parts) {
+            if (!p.active || p.type != targetType || !p.hasLastSample) continue
+            val elapsed = pktSample - p.lastPacketSample
+            if (elapsed < 0L) continue
+            val delta = elapsed % INTER_FRAME_SAMPLES
+            if (delta <= TIME_TOL || (INTER_FRAME_SAMPLES - delta) <= TIME_TOL) {
+                return p
+            }
+        }
+        return null
+    }
 
+    private fun pruneStaleParts(pktSample: Long) {
+        for (p in parts) {
+            if (p.active && p.hasLastSample && (pktSample - p.lastPacketSample) > PART_TIMEOUT_SAMPLES) {
+                resetPart(p)
+            }
+        }
+        if (hasFrameOrigin && parts.none { it.active }) {
+            hasFrameOrigin = false
+        }
+    }
+
+    private fun computeDriftLockedSlot(isPp: Boolean, pktSample: Long): Int {
+        if (!hasFrameOrigin) {
+            val anchorSlot = if (isPp) 12 else 0
+            frameOriginSample = pktSample - anchorSlot * INTER_SLOT_SAMPLES - (INTER_SLOT_SAMPLES / 2L)
+            hasFrameOrigin = true
+            return anchorSlot
+        }
+        val rel = ((pktSample - frameOriginSample) % INTER_FRAME_SAMPLES + INTER_FRAME_SAMPLES) % INTER_FRAME_SAMPLES
+        return (rel / INTER_SLOT_SAMPLES).toInt().coerceIn(0, 23)
+    }
+
+    private fun findOrAllocateValidPart(isPp: Boolean, pktSample: Long): LivePartState {
+        val targetType = if (isPp) PartType.PP else PartType.RFP
+        // 1. Frame-period timing match (immune to slot-boundary jitter & crystal drift)
+        val timedMatch = matchExistingPartByTiming(targetType, pktSample)
+        if (timedMatch != null) {
+            frameOriginSample = pktSample - timedMatch.slot * INTER_SLOT_SAMPLES - (INTER_SLOT_SAMPLES / 2L)
+            hasFrameOrigin = true
+            return timedMatch
+        }
+
+        val slot = computeDriftLockedSlot(isPp, pktSample)
+        // 2. Fallback exact (type, slot) match if active
+        for (p in parts) {
+            if (p.active && p.type == targetType && p.slot == slot) return p
+        }
+
+        // 3. Allocate free slot or evict stalest part
+        var free: LivePartState? = null
+        var stalest = parts[0]
+        var maxAge = -1L
+        for (p in parts) {
+            if (!p.active) {
+                free = p
+                break
+            }
+            val age = pktSample - p.lastPacketSample
+            if (age > maxAge) {
+                maxAge = age
+                stalest = p
+            }
+        }
+        val chosen = free ?: stalest
+        resetPart(chosen)
+        chosen.active = true
+        chosen.type = targetType
+        chosen.slot = slot
+        val key = defaultKey
+        if (key != null && (key.size == 8 || key.size == 16)) {
+            chosen.cipherAlgo = if (key.size == 16) 0x02 else 0x01
+        }
+        return chosen
+    }
+
+    private fun findPairedPart(ps: LivePartState): LivePartState? {
+        val oppType = if (ps.type == PartType.PP) PartType.RFP else PartType.PP
+        val duplexSlot = (ps.slot + 12) % 24
+        // 1. Prefer exact duplex slot (+12 mod 24)
+        for (p in parts) {
+            if (p.active && p.type == oppType && p.slot == duplexSlot) return p
+        }
+        // 2. Match by identical RFPI/IPUI
+        if (ps.partIdValid) {
+            for (p in parts) {
+                if (p.active && p.type == oppType && p.partIdValid && p.partIdHex == ps.partIdHex) return p
+            }
+        }
+        // 3. Fallback: first qtSynced RFP (for PP timing/MFN sync)
+        if (ps.type == PartType.PP) {
+            for (p in parts) {
+                if (p.active && p.type == PartType.RFP && p.qtSynced) return p
+            }
+        }
+        return null
+    }
+
+    private fun finalizePacket(isPp: Boolean, bitLen: Int, pktSample: Long) {
         val afield = ByteArray(8)
         for (i in 0 until 64) {
             afield[i ushr 3] = ((afield[i ushr 3].toInt() shl 1) or (captureBits[i].toInt() and 1)).toByte()
         }
 
+        // Verify A-field RCRC-16 BEFORE allocating/evicting parts so noise false-syncs never spawn ghost slots
         if (!DectCrc.verifyAfieldRcrc(afield)) {
-            ps.packetsBadCrc++
+            val targetType = if (isPp) PartType.PP else PartType.RFP
+            matchExistingPartByTiming(targetType, pktSample)?.let { it.packetsBadCrc++ }
             return
         }
-        ps.packetsOk++
 
-        // Sample-accurate slot & missed-frame tracking (46,080 samples = 10 ms DECT frame)
-        ps.slot = ((pktSample % INTER_FRAME_SAMPLES) / INTER_SLOT_SAMPLES).toInt().coerceIn(0, 23)
+        pruneStaleParts(pktSample)
+        val ps = findOrAllocateValidPart(isPp, pktSample)
+        val paired = findPairedPart(ps)
+        val auth = if (isPp && paired != null && paired.qtSynced) paired else ps
+        val isD80 = bitLen >= D80_BITS
+
+        ps.packetsOk++
+        totalValidPackets++
+
+        // Sample-accurate missed-frame tracking (46,080 samples = 10 ms DECT frame)
         val seqDiff = if (!ps.hasLastSample) {
             ps.hasLastSample = true
             ps.lastPacketSample = pktSample
@@ -293,17 +407,20 @@ class DectPacketReceiver(
             ps.lastPacketSample = pktSample
             val rem = elapsed % INTER_FRAME_SAMPLES
             when {
-                rem < TIME_TOL -> (elapsed / INTER_FRAME_SAMPLES).toInt().coerceIn(1, 32)
+                rem <= TIME_TOL -> (elapsed / INTER_FRAME_SAMPLES).toInt().coerceIn(1, 32)
                 INTER_FRAME_SAMPLES - rem <= TIME_TOL -> (1L + elapsed / INTER_FRAME_SAMPLES).toInt().coerceIn(1, 32)
                 else -> 1
             }
         }
 
         // Sequence gap filling with G.721 zero-input continuation (matching src/packet_decoder.cpp)
-        if (!isD80 && seqDiff in 2..8 && ps.qtSynced && ps.voicePresent && onComfortPcm != null) {
+        if (!isD80 && seqDiff in 2..8 && ps.qtSynced && ps.voicePresent) {
+            val emitFill = onComfortPcm != null && (!isPp || paired == null || !paired.voicePresent)
             repeat(seqDiff - 1) {
                 val fill = ShortArray(80) { ps.g721.decodeCodeword(0) }
-                onComfortPcm.invoke(isPp, fill)
+                if (emitFill) {
+                    onComfortPcm?.invoke(ps.slot, isPp, fill)
+                }
             }
         }
 
@@ -314,9 +431,11 @@ class DectPacketReceiver(
                 ps.multiframeNum = (ps.multiframeNum + (nextFn ushr 4)) and 0xFFFFFF
             }
             ps.frameNumber = nextFn and 0x0F
-            ppState.frameNumber = ps.frameNumber
-            ppState.multiframeNum = ps.multiframeNum
-            ppState.mfnSynced = ps.mfnSynced
+            paired?.let { pp ->
+                pp.frameNumber = ps.frameNumber
+                pp.multiframeNum = ps.multiframeNum
+                pp.mfnSynced = ps.mfnSynced
+            }
         }
 
         val header = afield[0].toInt() and 0xFF
@@ -332,7 +451,7 @@ class DectPacketReceiver(
                     ps.audit.sawSigEnc = true
                 }
                 if (!ps.cipherActive || key != null) {
-                    feedCchannelSegment(ps, cSeg)
+                    feedCchannelSegment(ps, paired, cSeg)
                 }
             }
             2 -> { // MT MAC control (Encryption control)
@@ -346,8 +465,7 @@ class DectPacketReceiver(
                     }
                     if (nextActive != ps.cipherActive) {
                         ps.cipherActive = nextActive
-                        rfpState.cipherActive = nextActive
-                        ppState.cipherActive = nextActive
+                        paired?.cipherActive = nextActive
                         if (nextActive) {
                             ps.audit.onCipherEnabled(ps.rxId, onAuditEntry)
                         }
@@ -367,8 +485,10 @@ class DectPacketReceiver(
                     ps.audit.reset()
                 }
                 if (!isPp) {
-                    ppState.qtSynced = true
-                    ppState.frameNumber = 8
+                    paired?.let { pp ->
+                        pp.qtSynced = true
+                        pp.frameNumber = 8
+                    }
                 }
                 val qh = (afield[1].toInt() ushr 4) and 0x0F
                 when (qh) {
@@ -380,8 +500,10 @@ class DectPacketReceiver(
                         ps.multiframeNum = mfn
                         ps.mfnSynced = true
                         if (!isPp) {
-                            ppState.multiframeNum = mfn
-                            ppState.mfnSynced = true
+                            paired?.let { pp ->
+                                pp.multiframeNum = mfn
+                                pp.mfnSynced = true
+                            }
                         }
                     }
                     11 -> {
@@ -468,12 +590,13 @@ class DectPacketReceiver(
                 xcrc = xReceived,
                 rcrcValid = true,
                 partSnapshot = ps.toPartInfo(),
+                activeParts = parts.filter { it.active }.map { it.toPartInfo() },
                 pcm80 = pcm
             )
         )
     }
 
-    private fun feedCchannelSegment(ps: LivePartState, seg: ByteArray) {
+    private fun feedCchannelSegment(ps: LivePartState, paired: LivePartState?, seg: ByteArray) {
         if (ps.cLen + 5 > ps.cBuf.size) {
             System.arraycopy(ps.cBuf, 5, ps.cBuf, 0, ps.cBuf.size - 5)
             ps.cLen = ps.cBuf.size - 5
@@ -501,18 +624,18 @@ class DectPacketReceiver(
                     0x4C, 0x4E -> { // {CIPHER-REQUEST} / {CIPHER-SUGGEST}
                         if (nwk.size > 4 && (nwk[2].toInt() and 0xFF) == 0x19 && (nwk[3].toInt() and 0xFF) >= 2) {
                             val info = DectKeyParser.parseCipherInfoOctet3(nwk[4].toInt() and 0xFF)
-                            rfpState.cipherAlgo = info.algoId
-                            ppState.cipherAlgo = info.algoId
+                            ps.cipherAlgo = info.algoId
+                            paired?.cipherAlgo = info.algoId
                             if (msgType == 0x4C) {
                                 val nextEnc = info.enabled
-                                rfpState.cipherActive = nextEnc
-                                ppState.cipherActive = nextEnc
+                                ps.cipherActive = nextEnc
+                                paired?.cipherActive = nextEnc
                             }
                             ps.cLen = 0
                             return
                         }
                     }
-                    0x44 -> { // {KEY-ALLOCATE}: extract <<RS>> (0x0E) -> RS_pairing
+                    0x42, 0x44 -> { // {KEY-ALLOCATE} (0x42): extract <<RS>> (0x0E) -> RS_pairing
                         var pos = 2
                         while (pos + 2 < nwkLen) {
                             val ei = nwk[pos].toInt() and 0xFF
@@ -554,8 +677,8 @@ class DectPacketReceiver(
                         }
                     }
                     0x41 -> { // {AUTHENTICATION-REPLY}: extract <<RES>> (0x0D) -> RES1
-                        rfpState.audit.sawPtAuth = true
-                        ppState.audit.sawPtAuth = true
+                        ps.audit.sawPtAuth = true
+                        paired?.audit?.sawPtAuth = true
                         var pos = 2
                         while (pos + 2 < nwkLen) {
                             val ei = nwk[pos].toInt() and 0xFF
@@ -580,12 +703,14 @@ class DectPacketReceiver(
     }
 
     companion object {
+        const val MAX_PARTS = 8
         const val P32_BITS = 388
         const val D80_BITS = 868
         private const val SMPL_BUF_LEN = 128
         private const val INTER_SLOT_SAMPLES = 480L * 4L
         private const val INTER_FRAME_SAMPLES = INTER_SLOT_SAMPLES * 24L
-        private const val TIME_TOL = 10L
+        private const val TIME_TOL = 48L
+        private const val PART_TIMEOUT_SAMPLES = 48L * INTER_FRAME_SAMPLES
         private const val RFP_SYNC_WORD = 0xAAAAE98A.toInt()
         private const val PP_SYNC_WORD = 0x55551675
 

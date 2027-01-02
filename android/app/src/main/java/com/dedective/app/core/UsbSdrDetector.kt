@@ -164,10 +164,23 @@ object UsbSdrDetector {
         )
     }
 
+    fun isRtlSdr(vid: Int, pid: Int): Boolean = when (vid) {
+        0x0BDA -> pid == 0x2838 || pid == 0x2832
+        0x0CCD -> pid == 0x00A9 || pid == 0x00B3 || pid == 0x00B4 || pid == 0x00B7 || pid == 0x00D3 || pid == 0x00D7 || pid == 0x00E0
+        0x1D19 -> pid == 0x1101 || pid == 0x1102 || pid == 0x1103 || pid == 0x1104
+        0x185B -> pid == 0x0620 || pid == 0x0650 || pid == 0x0680
+        0x0458 -> pid == 0x707F
+        0x1B80 -> pid == 0xD393 || pid == 0xD394 || pid == 0xD395 || pid == 0xD397 || pid == 0xD398 || pid == 0xD39D || pid == 0xD3A4 || pid == 0xD3A8 || pid == 0xD3AF || pid == 0xD3B0
+        0x1F4D -> pid == 0xB803 || pid == 0xC803 || pid == 0xD286 || pid == 0xD803
+        else -> false
+    }
+
+    fun isSupportedSdr(vid: Int, pid: Int): Boolean = classify(vid, pid) != null
+
     private fun classify(vid: Int, pid: Int): SourceType? = when {
         vid == VID_HACKRF && (pid == PID_HACKRF_ONE || pid == PID_HACKRF_JAWBREAKER || pid == PID_RAD1O) ->
             SourceType.HACKRF
-        vid == 0x0BDA && (pid == 0x2838 || pid == 0x2832) -> SourceType.RTL_SDR
+        isRtlSdr(vid, pid) -> SourceType.RTL_SDR
         vid == VID_SDRPLAY -> SourceType.SDRPLAY
         vid == VID_ANALOG_DEVICES && pid == PID_PLUTO_SDR -> SourceType.PLUTO
         else -> null
